@@ -3,6 +3,8 @@
 #   python3.11 -m venv .venv
 #   .venv/bin/pip install -r requirements.txt
 fastapi>=0.115
+# FastAPI 0.165.1 NativeTelemetry calls get_logger() with args incompatible with opentelemetry-api 1.46+
+opentelemetry-api<1.46
 uvicorn[standard]>=0.30
 pydantic>=2.7
 music21>=9.1
