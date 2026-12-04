@@ -22,6 +22,7 @@ from .models import (
     AnalyticsSummary,
     AssignRequest,
     AutotagReport,
+    DispositionRequest,
     EventBatch,
     IdentificationQuality,
     IngestResult,
@@ -149,9 +150,10 @@ def report_capture(body: CaptureReportIn) -> CaptureReport:
 @router.get("/sittings", response_model=list[SittingSummary])
 def sittings(
     limit: int = Query(default=20, ge=1, le=200),
+    include_ignored: bool = False,
     conn: sqlite3.Connection = Depends(get_conn),
 ) -> list[SittingSummary]:
-    return store.list_sittings_conn(conn, limit)
+    return store.list_sittings_conn(conn, limit, include_ignored=include_ignored)
 
 
 @router.get("/sittings/{sitting_id}", response_model=SittingDetail)
@@ -207,6 +209,14 @@ def set_segment_kind(segment_id: int, body: PracticeKindRequest) -> list[Segment
     carrying both would have to explain which of the two a null meant.
     """
     return _handle(store.set_practice_kind, segment_id, body.action, body.kind)
+
+
+@router.patch("/segments/{segment_id}/disposition", response_model=list[SegmentSummary])
+def set_segment_disposition(
+    segment_id: int, body: DispositionRequest
+) -> list[SegmentSummary]:
+    """Mark a segment as technique or ignored, or clear its disposition."""
+    return _handle(store.set_disposition, segment_id, body.disposition)
 
 
 @router.post("/segments/{segment_id}/split", response_model=list[SegmentSummary])

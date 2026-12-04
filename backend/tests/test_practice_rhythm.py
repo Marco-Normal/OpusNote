@@ -275,3 +275,80 @@ def test_the_daily_series_keeps_the_empty_days(conn) -> None:
     weekly = next(lag for lag in store.rhythm(conn, days=21).autocorrelations if lag.lag == 7)
     assert weekly.pairs == 14
     assert weekly.r is not None and weekly.r > 0.9
+
+
+def test_ignored_segments_and_all_ignored_sittings_are_excluded_from_rhythm(conn) -> None:
+    """All-ignored sittings do not count (nor steal first-sitting rank), mixed sittings
+    subtract ignored segment durations across weeks/weekdays/hours (Q3=A), and
+    technique segments remain included."""
+    monday = _this_monday() - WEEK
+    tuesday = monday + timedelta(days=1)
+
+    # Monday 09:00: all-ignored sitting (15 min) — must not count or steal first_minutes!
+    mon_ignored = _sitting_at(conn, _at(monday, 9, 0, 0), 15, 0)
+    seg_all_ig = conn.execute(
+        "INSERT INTO segments (sitting_id, start_ms, end_ms, disposition)"
+        " VALUES (?, 0, 900000, 'ignored')",
+        (mon_ignored,),
+    ).lastrowid
+    conn.execute(
+        "INSERT INTO segment_metrics (segment_id, duration_s, median_tempo, restarts)"
+        " VALUES (?, 900.0, 200.0, 10)",
+        (seg_all_ig,),
+    )
+
+    # Monday 23:40..01:00 (80 min: 20 min in hour 23, 60 min in hour 0),
+    # with first 20 min [0..1_200_000] ignored and remaining 60 min marked 'technique'.
+    mon_mixed = _sitting_at(conn, _at(monday, 23, 40, 0), 80, 0)
+    seg_mix_ig = conn.execute(
+        "INSERT INTO segments (sitting_id, start_ms, end_ms, disposition)"
+        " VALUES (?, 0, 1200000, 'ignored')",
+        (mon_mixed,),
+    ).lastrowid
+    conn.execute(
+        "INSERT INTO segment_metrics (segment_id, duration_s, median_tempo, restarts)"
+        " VALUES (?, 1200.0, 300.0, 20)",
+        (seg_mix_ig,),
+    )
+    seg_mix_tech = conn.execute(
+        "INSERT INTO segments (sitting_id, start_ms, end_ms, disposition)"
+        " VALUES (?, 1200000, 4800000, 'technique')",
+        (mon_mixed,),
+    ).lastrowid
+    conn.execute(
+        "INSERT INTO segment_metrics (segment_id, duration_s, median_tempo, restarts)"
+        " VALUES (?, 3600.0, 120.0, 60)",
+        (seg_mix_tech,),
+    )
+
+    # Tuesday 18:00: plain 20-min active sitting with 0 segments (remains visible).
+    _sitting_at(conn, _at(tuesday, 18, 0, 0), 20, 0)
+    conn.commit()
+
+    summary = store.rhythm(conn, tz_offset_minutes=0)
+    assert summary.sittings == 2
+    assert summary.practised_days == 2
+    assert summary.minutes == 80.0  # 60.0 (mixed) + 20.0 (tuesday)
+    assert summary.longest_session_minutes == 60.0
+
+    week = next(row for row in summary.weeks if row.week_start == monday.isoformat())
+    assert week.sittings == 2
+    assert week.practised_days == 2
+    assert week.minutes == 80.0
+    # Because mon_ignored was excluded, mon_mixed is position=1 on Monday -> all 80 in first_minutes.
+    assert week.first_minutes == 80.0
+    assert week.extra_minutes == 0.0
+
+    # Hour buckets reflect the 23:40-00:00 ignored stretch removed from hour 23.
+    assert summary.hours[9].sittings == 0
+    assert summary.hours[9].minutes == 0.0
+    assert summary.hours[23].sittings == 1
+    assert summary.hours[23].minutes == 0.0
+    assert summary.hours[0].minutes == 60.0
+    assert summary.hours[18].minutes == 20.0
+
+    # Technique metrics include the 'technique' segment and exclude both 'ignored' segments.
+    assert summary.technique.segments == 1
+    assert summary.technique.measured_minutes == 60.0
+    assert summary.technique.mean_tempo == 120.0
+    assert summary.technique.restarts_per_minute == 1.0

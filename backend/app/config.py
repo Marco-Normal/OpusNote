@@ -212,6 +212,20 @@ class Settings:
     autotag_prompt_probability: float = _env_float(
         "SRT_AUTOTAG_PROMPT_PROBABILITY", 0.5
     )
+    #: Open-set emission floor for the synthetic UNKNOWN state in `sequence.decode`.
+    #: Segments whose best repertoire match scores below this lose to UNKNOWN rather
+    #: than being forced onto the closest known piece. Calibrated by the
+    #: `[0.35, 0.40, 0.45, 0.50, 0.55, 0.60, 0.65]` sweep in
+    #: `backend/tools/measure_autotag.py` over 260 synthetic negative controls
+    #: (48 random playing, 32 chromatic thirds, 180 major/minor scales) on 1-piece
+    #: and multi-piece sittings: at 0.65, solo false auto-tags drop to 0% on
+    #: random playing and chromatic thirds (vs 4% and 22% at 0.60), solo UNKNOWN
+    #: rejection reaches 47.3% (8 pieces) / 63.1% (32 pieces) and embedded
+    #: rejection reaches 24.6%/27.3% (8p 1-piece/multi-piece) and 30.8%/35.0%
+    #: (32p 1-piece/multi-piece), while positive whole-drill false-UNKNOWN stays
+    #: 0/72 (8p) and 0/288 (32p) and quarter-fragment false-UNKNOWN is 0/72 (8p)
+    #: and 1/288 (32p).
+    autotag_unknown_score: float = _env_float("SRT_AUTOTAG_UNKNOWN_SCORE", 0.65)
 
     #: Largest recording accepted by the upload endpoint, in megabytes. A cap that
     #: only trusts the client's declared size is not a cap, so it is enforced while

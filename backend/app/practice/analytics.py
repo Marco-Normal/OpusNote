@@ -20,7 +20,14 @@ from .models import (
     TempoPoint,
     TempoSeries,
 )
-from .store_core import NotFound, _find_sitting, list_sittings_conn
+from .store_core import (
+    NotFound,
+    _find_sitting,
+    active_sitting_sql,
+    effective_sitting_duration_ms_sql,
+    list_sittings_conn,
+    non_ignored_note_sql,
+)
 
 def _minutes(seconds: float | None) -> float:
     return round((seconds or 0.0) / 60.0, 1)
@@ -48,23 +55,24 @@ def calendar(conn: sqlite3.Connection, days: int) -> list[CalendarDay]:
     answer is unchanged.
     """
     since = (_today() - timedelta(days=days - 1)).isoformat()
+    active_s = active_sitting_sql("s")
     days_rows = conn.execute(
-        """
-        SELECT local_date AS date,
+        f"""
+        SELECT s.local_date AS date,
                COUNT(*) AS sittings,
-               SUM(ended_ms - started_ms) / 60000.0 AS minutes
-        FROM sittings
-        WHERE local_date >= ?
-        GROUP BY local_date
-        ORDER BY local_date
+               SUM({effective_sitting_duration_ms_sql("s")}) / 60000.0 AS minutes
+        FROM sittings s
+        WHERE s.local_date >= ? AND {active_s}
+        GROUP BY s.local_date
+        ORDER BY s.local_date
         """,
         (since,),
     ).fetchall()
     note_rows = conn.execute(
-        "SELECT s.local_date AS date, COUNT(*) AS notes"
-        " FROM note_events e JOIN sittings s ON s.id = e.sitting_id"
-        " WHERE s.local_date >= ?"
-        " GROUP BY s.local_date",
+        f"SELECT s.local_date AS date, COUNT(*) AS notes"
+        f" FROM note_events e JOIN sittings s ON s.id = e.sitting_id"
+        f" WHERE s.local_date >= ? AND {active_s} AND {non_ignored_note_sql('e')}"
+        f" GROUP BY s.local_date",
         (since,),
     ).fetchall()
     notes_by_date = {row["date"]: int(row["notes"]) for row in note_rows}
@@ -142,7 +150,9 @@ def by_piece(conn: sqlite3.Connection, days: int) -> list[PiecePractice]:
         JOIN pieces p ON p.id = g.piece_id
         LEFT JOIN composers c ON c.id = p.composer_id
         LEFT JOIN segment_metrics m ON m.segment_id = g.id
-        WHERE g.piece_id IS NOT NULL AND s.local_date >= ?
+        WHERE g.piece_id IS NOT NULL
+          AND (g.disposition IS NULL OR g.disposition <> 'ignored')
+          AND s.local_date >= ?
         GROUP BY p.id
         ORDER BY seconds DESC, p.title COLLATE NOCASE
         """,
@@ -210,6 +220,7 @@ def neglected(conn: sqlite3.Connection, limit: int = 8) -> list[NeglectedPiece]:
         FROM pieces p
         LEFT JOIN composers c ON c.id = p.composer_id
         LEFT JOIN segments g ON g.piece_id = p.id
+         AND (g.disposition IS NULL OR g.disposition <> 'ignored')
         LEFT JOIN sittings s ON s.id = g.sitting_id
         -- `active` only. `paused` is a deliberate decision by the player and `completed` is a
         -- piece that is done; reporting either as neglected is the list arguing with them.
@@ -253,7 +264,9 @@ def tempo_series(conn: sqlite3.Connection, piece_id: int) -> TempoSeries:
         FROM segments g
         JOIN sittings s ON s.id = g.sitting_id
         JOIN segment_metrics m ON m.segment_id = g.id
-        WHERE g.piece_id = ? AND m.median_tempo IS NOT NULL
+        WHERE g.piece_id = ?
+          AND (g.disposition IS NULL OR g.disposition <> 'ignored')
+          AND m.median_tempo IS NOT NULL
         ORDER BY s.local_date, g.start_ms
         """,
         (piece_id,),
@@ -275,13 +288,15 @@ def tempo_series(conn: sqlite3.Connection, piece_id: int) -> TempoSeries:
 def sources(conn: sqlite3.Connection, days: int) -> list[SourceSplit]:
     since = (_today() - timedelta(days=days - 1)).isoformat()
     rows = conn.execute(
-        """
+        f"""
         SELECT s.source,
-               SUM(s.ended_ms - s.started_ms) / 60000.0 AS minutes,
+               SUM({effective_sitting_duration_ms_sql("s")}) / 60000.0 AS minutes,
                (SELECT COUNT(*) FROM note_events e JOIN sittings s2 ON s2.id = e.sitting_id
-                 WHERE s2.source = s.source AND s2.local_date >= ?) AS notes
+                 WHERE s2.source = s.source AND s2.local_date >= ?
+                   AND {active_sitting_sql("s2")}
+                   AND {non_ignored_note_sql("e")}) AS notes
         FROM sittings s
-        WHERE s.local_date >= ?
+        WHERE s.local_date >= ? AND {active_sitting_sql("s")}
         GROUP BY s.source
         ORDER BY minutes DESC
         """,
@@ -326,6 +341,7 @@ def kinds_breakdown(conn: sqlite3.Connection, days: int) -> list[PracticeKindSpl
             FROM segments g
             JOIN sittings s ON s.id = g.sitting_id
             WHERE s.local_date >= ?1
+              AND (g.disposition IS NULL OR g.disposition <> 'ignored')
         )
         SELECT kind, SUM(minutes) AS minutes, SUM(notes) AS notes, COUNT(*) AS segments
         FROM per_segment
@@ -380,7 +396,9 @@ def streak(conn: sqlite3.Connection) -> Streak:
     """
     rows = [
         row["local_date"]
-        for row in conn.execute("SELECT DISTINCT local_date FROM sittings")
+        for row in conn.execute(
+            f"SELECT DISTINCT s.local_date FROM sittings s WHERE {active_sitting_sql('s')}"
+        )
     ]
     dates = {datetime.fromisoformat(value).date() for value in rows}
     today = _today()
@@ -422,9 +440,16 @@ def summary(conn: sqlite3.Connection, days: int = 30, recent: int = 10) -> Analy
     calendar_days = calendar(conn, days)
     today = _today().isoformat()
     totals = conn.execute(
-        "SELECT COALESCE(SUM(ended_ms - started_ms), 0) / 60000.0 AS minutes,"
-        " MAX(ended_ms) AS last_ms,"
-        " (SELECT COUNT(*) FROM note_events) AS notes FROM sittings"
+        f"""
+        SELECT COALESCE(SUM({effective_sitting_duration_ms_sql("s")}), 0) / 60000.0 AS minutes,
+               MAX(s.ended_ms) AS last_ms,
+               (SELECT COUNT(*) FROM note_events e
+                 JOIN sittings s2 ON s2.id = e.sitting_id
+                 WHERE {active_sitting_sql("s2")}
+                   AND {non_ignored_note_sql("e")}) AS notes
+        FROM sittings s
+        WHERE {active_sitting_sql("s")}
+        """
     ).fetchone()
     run = streak(conn)
     return AnalyticsSummary(

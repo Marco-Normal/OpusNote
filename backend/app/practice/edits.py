@@ -18,7 +18,7 @@ from .materialise import (
     _tag_from_workouts,
     offer_practice_kinds,
 )
-from .models import PracticeKind, SegmentSummary
+from .models import PracticeKind, SegmentDisposition, SegmentSummary
 from .store_core import (
     _SETTLED,
     ConfirmationRequired,
@@ -30,7 +30,7 @@ from .store_core import (
 def _segment_or_raise(conn: sqlite3.Connection, segment_id: int) -> sqlite3.Row:
     row = conn.execute(
         "SELECT id, sitting_id, start_ms, end_ms, piece_id, source, workout_id,"
-        " confidence, identified_by, practice_kind, practice_kind_basis"
+        " confidence, identified_by, practice_kind, practice_kind_basis, disposition"
         " FROM segments WHERE id = ?",
         (segment_id,),
     ).fetchone()
@@ -69,7 +69,8 @@ def _settle_label(
 
     conn.execute(
         "UPDATE segments SET piece_id = ?1, confidence = ?2, identified_by = ?3,"
-        " source = ?4 WHERE id = ?5",
+        " source = ?4, disposition = CASE WHEN ?1 IS NOT NULL THEN NULL ELSE disposition END"
+        " WHERE id = ?5",
         (
             piece_id,
             None if piece_id is None else 1.0,
@@ -172,6 +173,66 @@ def assign_piece(
         return _segment_rows(conn, int(row["sitting_id"]))
 
 
+def set_disposition(
+    segment_id: int,
+    disposition: SegmentDisposition | None,
+    db_path: Path | None = None,
+) -> list[SegmentSummary]:
+    """Mark a segment as non-piece practice ('technique' or 'ignored'), or clear it.
+
+    Disposition and piece identity are mutually exclusive: setting a disposition clears
+    any piece label (and records a rejection if the matcher had guessed it), and clearing
+    a disposition resets ``identified_by`` to ``'workout'`` when a workout produced the
+    segment or ``NULL`` otherwise.
+    """
+    if disposition is not None and disposition not in ("technique", "ignored"):
+        raise InvalidRequest(f"{disposition!r} is not a valid disposition")
+
+    # `immediate`: every one of these reads a row and then writes what it read, and the app's
+    # own design has two machines writing this file. A deferred transaction would fix its snapshot
+    # at the first SELECT and then fail the write as "database is locked" if anything committed in
+    # between — SQLITE_BUSY_SNAPSHOT, which `busy_timeout` does not retry.
+    with db.transaction(db_path, immediate=True) as conn:
+        row = _segment_or_raise(conn, segment_id)
+        sitting_id = int(row["sitting_id"])
+
+        if disposition is not None:
+            previous = row["piece_id"]
+            inferred = row["identified_by"] == "similarity"
+            if disposition == "ignored" and row["practice_kind_basis"] == "offered":
+                conn.execute(
+                    "UPDATE segments SET disposition = ?1, piece_id = NULL, confidence = NULL,"
+                    " identified_by = 'manual', practice_kind = NULL, practice_kind_basis = NULL"
+                    " WHERE id = ?2",
+                    (disposition, segment_id),
+                )
+            else:
+                conn.execute(
+                    "UPDATE segments SET disposition = ?1, piece_id = NULL, confidence = NULL,"
+                    " identified_by = 'manual' WHERE id = ?2",
+                    (disposition, segment_id),
+                )
+            if inferred:
+                _store._record_outcome(
+                    conn,
+                    segment_id=segment_id,
+                    guessed_piece_id=int(previous) if previous is not None else None,
+                    resolved_piece_id=None,
+                    action="rejected",
+                    accepted=False,
+                    score=row["confidence"],
+                )
+        else:
+            if row["disposition"] is not None or row["piece_id"] is None:
+                reset_identified_by = "workout" if row["workout_id"] is not None else None
+                conn.execute(
+                    "UPDATE segments SET disposition = NULL, identified_by = ?1 WHERE id = ?2",
+                    (reset_identified_by, segment_id),
+                )
+
+        return _segment_rows(conn, sitting_id)
+
+
 def split_segment(
     segment_id: int, at_ms: int, db_path: Path | None = None
 ) -> list[SegmentSummary]:
@@ -210,13 +271,13 @@ def split_segment(
             " practice_kind = ?3, practice_kind_basis = ?4 WHERE id = ?5",
             (int(left[0]["onset_ms"]), left_end, inherit_kind, inherit_basis, segment_id),
         )
-        # The new half inherits *what the activity was* — source and workout —
+        # The new half inherits *what the activity was* — source, workout and disposition —
         # because splitting a boundary says nothing about which piece it is, and
         # a piece label would have to arbitrarily belong to one side.
         conn.execute(
             "INSERT INTO segments (sitting_id, start_ms, end_ms, source, workout_id,"
-            " practice_kind, practice_kind_basis)"
-            " VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            " practice_kind, practice_kind_basis, disposition, identified_by)"
+            " VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             (
                 sitting_id,
                 int(right[0]["onset_ms"]),
@@ -225,6 +286,10 @@ def split_segment(
                 row["workout_id"],
                 inherit_kind,
                 inherit_basis,
+                row["disposition"],
+                "manual"
+                if row["disposition"] is not None
+                else ("workout" if row["workout_id"] is not None else None),
             ),
         )
         _refresh_metrics(conn, sitting_id)
@@ -263,7 +328,23 @@ def merge_segments(
         if between:
             raise InvalidRequest("segments are not adjacent")
 
-        from_low = low["piece_id"] is not None
+        if low["piece_id"] is not None:
+            carrier, merged_disposition = low, None
+        elif high["piece_id"] is not None:
+            carrier, merged_disposition = high, None
+        elif low["disposition"] is not None:
+            carrier, merged_disposition = low, low["disposition"]
+        elif high["disposition"] is not None:
+            carrier, merged_disposition = high, high["disposition"]
+        elif (
+            low["workout_id"] is not None
+            or low["source"] is not None
+            or low["identified_by"] is not None
+        ):
+            carrier, merged_disposition = low, None
+        else:
+            carrier, merged_disposition = high, None
+
         # The kind follows the same rule as the piece label: whichever half carries one
         # wins, and the earlier half is preferred when both do. An offer is not carried,
         # for the reason `_counted_kind` gives.
@@ -273,16 +354,20 @@ def merge_segments(
         merged_basis = low_basis if low_kind is not None else high_basis
         conn.execute(
             "UPDATE segments SET start_ms = ?1, end_ms = ?2, piece_id = ?3,"
-            " confidence = ?4, identified_by = ?5, practice_kind = ?6,"
-            " practice_kind_basis = ?7 WHERE id = ?8",
+            " confidence = ?4, identified_by = ?5, source = ?6, workout_id = ?7,"
+            " practice_kind = ?8, practice_kind_basis = ?9, disposition = ?10"
+            " WHERE id = ?11",
             (
                 int(low["start_ms"]),
                 int(high["end_ms"]),
-                low["piece_id"] if from_low else high["piece_id"],
-                low["confidence"] if from_low else high["confidence"],
-                low["identified_by"] if from_low else high["identified_by"],
+                carrier["piece_id"],
+                carrier["confidence"],
+                carrier["identified_by"],
+                carrier["source"],
+                carrier["workout_id"],
                 merged_kind,
                 merged_basis,
+                merged_disposition,
                 int(low["id"]),
             ),
         )
@@ -309,12 +394,13 @@ def resegment_sitting(
         if sitting is None:
             raise NotFound(f"no sitting {sitting_id}")
         labelled = conn.execute(
-            "SELECT COUNT(*) FROM segments WHERE sitting_id = ? AND piece_id IS NOT NULL",
+            "SELECT COUNT(*) FROM segments WHERE sitting_id = ?"
+            " AND (piece_id IS NOT NULL OR disposition IS NOT NULL)",
             (sitting_id,),
         ).fetchone()[0]
         if labelled and not confirm:
             raise ConfirmationRequired(
-                f"{labelled} segment(s) carry a piece; confirm=true discards that"
+                f"{labelled} segment(s) carry a piece or disposition; confirm=true discards that"
             )
         conn.execute("DELETE FROM segments WHERE sitting_id = ?", (sitting_id,))
     return _store.ensure_segments(sitting_id, now_ms=now_ms, db_path=db_path)

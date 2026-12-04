@@ -35,6 +35,10 @@ PracticeKind = Literal[
 #: the autotag bands and `pedal_basis` follow.
 PracticeKindBasis = Literal["offered", "manual", "accepted"]
 
+#: What a segment is when it is not a repertoire piece: 'technique' is scales,
+#: arpeggios or exercises; 'ignored' is noodling or testing excluded from active totals.
+SegmentDisposition = Literal["technique", "ignored"]
+
 
 class WireNote(BaseModel):
     epoch_ms: int = Field(description="Absolute event time, ms since the Unix epoch")
@@ -178,6 +182,8 @@ class SegmentSummary(BaseModel):
     practice_kind: PracticeKind | None = None
     #: 'offered' is a proposal the player has not answered and counts in no aggregate.
     practice_kind_basis: PracticeKindBasis | None = None
+    disposition: SegmentDisposition | None = None
+    technique_suggested: bool = False
     note_count: int
     metrics: SegmentMetricsOut | None = None
     #: What this segment might be, best first. Present only while it is undecided:
@@ -389,6 +395,10 @@ class SittingDetail(BaseModel):
 
 class AssignRequest(BaseModel):
     piece_id: int | None = None
+
+
+class DispositionRequest(BaseModel):
+    disposition: SegmentDisposition | None = None
 
 
 class SplitRequest(BaseModel):

@@ -85,6 +85,7 @@ EXPECTED_COLUMNS: dict[str, set[str]] = {
     "segments": {
         "id", "sitting_id", "start_ms", "end_ms", "piece_id", "source", "workout_id",
         "confidence", "identified_by", "practice_kind", "practice_kind_basis",
+        "disposition",
     },
     "sitting_marks": {"id", "sitting_id", "onset_ms", "epoch_ms"},
     "sittings": {
@@ -638,3 +639,160 @@ def test_the_passage_table_exists_on_fresh_and_upgraded_databases() -> None:
             }
         finally:
             conn.close()
+
+
+def test_v8_to_v9_adds_disposition_updates_triggers_and_preserves_rows() -> None:
+    """v8 -> v9 adds `segments.disposition` (NULL default), updates reference triggers,
+    preserves all `note_events` and `sittings` rows untouched, and bumps
+    `reference_state.version` on `technique` changes (not on `ignored` from unlabelled).
+    """
+    path = _fresh_path("v8-to-v9.sqlite3")
+    db.init_db(path)
+
+    # Reshape into an authentic v8 database: `segments` without `disposition`,
+    # v8 `trg_segments_reference_*` triggers, `PRAGMA user_version = 8`, and seeded rows.
+    conn = sqlite3.connect(path)
+    conn.row_factory = sqlite3.Row
+    try:
+        conn.executescript(
+            """
+            DROP TRIGGER IF EXISTS trg_segments_reference_insert;
+            DROP TRIGGER IF EXISTS trg_segments_reference_update;
+            DROP TRIGGER IF EXISTS trg_segments_reference_delete;
+            DROP TABLE segments;
+
+            CREATE TABLE segments (
+                id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+                sitting_id          INTEGER NOT NULL REFERENCES sittings(id) ON DELETE CASCADE,
+                start_ms            INTEGER NOT NULL,
+                end_ms              INTEGER NOT NULL,
+                piece_id            INTEGER REFERENCES pieces(id) ON DELETE SET NULL,
+                source              TEXT,
+                workout_id          INTEGER REFERENCES workouts(id) ON DELETE SET NULL,
+                confidence          REAL,
+                identified_by       TEXT,
+                practice_kind       TEXT,
+                practice_kind_basis TEXT
+            );
+            CREATE INDEX idx_segments_sitting ON segments(sitting_id, start_ms);
+            CREATE INDEX idx_segments_piece ON segments(piece_id);
+
+            CREATE TRIGGER trg_segments_reference_insert
+            AFTER INSERT ON segments
+            WHEN NEW.piece_id IS NOT NULL AND COALESCE(NEW.identified_by, '') <> 'similarity'
+            BEGIN
+                UPDATE reference_state SET version = version + 1 WHERE id = 1;
+            END;
+
+            CREATE TRIGGER trg_segments_reference_update
+            AFTER UPDATE OF piece_id, identified_by, start_ms, end_ms ON segments
+            WHEN (OLD.piece_id IS NOT NULL AND COALESCE(OLD.identified_by, '') <> 'similarity')
+              OR (NEW.piece_id IS NOT NULL AND COALESCE(NEW.identified_by, '') <> 'similarity')
+            BEGIN
+                UPDATE reference_state SET version = version + 1 WHERE id = 1;
+            END;
+
+            CREATE TRIGGER trg_segments_reference_delete
+            AFTER DELETE ON segments
+            WHEN OLD.piece_id IS NOT NULL AND COALESCE(OLD.identified_by, '') <> 'similarity'
+            BEGIN
+                UPDATE reference_state SET version = version + 1 WHERE id = 1;
+            END;
+
+            PRAGMA foreign_keys = ON;
+            INSERT INTO sittings
+                (id, started_ms, ended_ms, started_at, ended_at, local_date, source, tz_offset_minutes)
+            VALUES
+                (1, 1700000000000, 1700000060000, '2023-11-14 22:13:20', '2023-11-14 22:14:20',
+                 '2023-11-14', 'web_midi', 0);
+
+            INSERT INTO note_events (id, sitting_id, onset_ms, duration_ms, pitch, velocity, channel)
+            VALUES
+                (1, 1, 100, 250, 60, 80, 0),
+                (2, 1, 500, 300, 64, 75, 0);
+
+            INSERT INTO segments (id, sitting_id, start_ms, end_ms, piece_id, identified_by)
+            VALUES
+                (1, 1, 0, 10000, NULL, NULL),
+                (2, 1, 10000, 20000, NULL, NULL);
+
+            PRAGMA user_version = 8;
+            """
+        )
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 8
+        assert "disposition" not in _columns(conn, "segments")
+        before_sittings = [
+            dict(row) for row in conn.execute("SELECT * FROM sittings ORDER BY id")
+        ]
+        before_notes = [
+            dict(row) for row in conn.execute("SELECT * FROM note_events ORDER BY id")
+        ]
+    finally:
+        conn.close()
+
+    db.init_db(path)
+
+    conn = db.connect(path)
+    try:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 9
+        assert "disposition" in _columns(conn, "segments")
+
+        dispositions = [
+            row["disposition"]
+            for row in conn.execute("SELECT disposition FROM segments ORDER BY id")
+        ]
+        assert dispositions == [None, None]
+
+        after_sittings = [
+            dict(row) for row in conn.execute("SELECT * FROM sittings ORDER BY id")
+        ]
+        after_notes = [
+            dict(row) for row in conn.execute("SELECT * FROM note_events ORDER BY id")
+        ]
+        assert after_sittings == before_sittings
+        assert after_notes == before_notes
+
+        def _ref_version() -> int:
+            return int(conn.execute("SELECT version FROM reference_state WHERE id = 1").fetchone()[0])
+
+        v0 = _ref_version()
+
+        # Unlabelled -> ignored must NOT bump reference_state.version.
+        conn.execute("UPDATE segments SET disposition = 'ignored' WHERE id = 1")
+        assert _ref_version() == v0
+
+        # Ignored -> unlabelled (NULL) must NOT bump reference_state.version.
+        conn.execute("UPDATE segments SET disposition = NULL WHERE id = 1")
+        assert _ref_version() == v0
+
+        # Unlabelled -> technique MUST bump reference_state.version.
+        conn.execute("UPDATE segments SET disposition = 'technique' WHERE id = 1")
+        assert _ref_version() == v0 + 1
+
+        # Boundary change on a technique segment MUST bump reference_state.version.
+        conn.execute("UPDATE segments SET end_ms = 11000 WHERE id = 1")
+        assert _ref_version() == v0 + 2
+
+        # Technique -> ignored MUST bump reference_state.version.
+        conn.execute("UPDATE segments SET disposition = 'ignored' WHERE id = 1")
+        assert _ref_version() == v0 + 3
+
+        # Inserting a technique segment MUST bump; deleting it MUST bump.
+        conn.execute(
+            "INSERT INTO segments (id, sitting_id, start_ms, end_ms, disposition)"
+            " VALUES (3, 1, 20000, 30000, 'technique')"
+        )
+        assert _ref_version() == v0 + 4
+        conn.execute("DELETE FROM segments WHERE id = 3")
+        assert _ref_version() == v0 + 5
+
+        # Inserting/deleting an ignored segment MUST NOT bump.
+        conn.execute(
+            "INSERT INTO segments (id, sitting_id, start_ms, end_ms, disposition)"
+            " VALUES (4, 1, 20000, 30000, 'ignored')"
+        )
+        assert _ref_version() == v0 + 5
+        conn.execute("DELETE FROM segments WHERE id = 4")
+        assert _ref_version() == v0 + 5
+    finally:
+        conn.close()

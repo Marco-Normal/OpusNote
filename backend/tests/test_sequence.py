@@ -185,3 +185,151 @@ def test_thresholds_that_contradict_each_other_are_refused():
     belief = decode_one([fragment(1, **{"2": 0.9, "3": 0.1})])[0]
     with pytest.raises(ValueError):
         band(belief, auto_probability=0.4, prompt_probability=0.5, min_notes=NOTES)
+
+
+# --------------------------------------------------------------------------
+# Open-set UNKNOWN and TECHNIQUE states
+# --------------------------------------------------------------------------
+
+
+def test_open_set_unknown_removes_single_piece_short_circuit():
+    low = decode([fragment(1, **{"4": 0.30})], switch=0.10, temperature=0.02, unknown_score=0.62)[0]
+    assert low.winner_kind == "unknown"
+    assert low.chosen is None
+    assert low.unknown_probability > 0.99
+    assert set(low.probabilities) == {4}
+    assert low.probabilities[4] + low.unknown_probability == pytest.approx(1.0)
+    assert band(low, auto_probability=0.99, prompt_probability=0.5, min_notes=NOTES) == "none"
+
+    high = decode([fragment(1, **{"4": 0.90})], switch=0.10, temperature=0.02, unknown_score=0.62)[0]
+    assert high.winner_kind == "repertoire"
+    assert high.chosen == 4
+    assert high.probabilities[4] > 0.99
+    # Single real repertoire piece is still offered, never auto-written.
+    assert band(high, auto_probability=0.99, prompt_probability=0.5, min_notes=NOTES) == "suggest"
+
+
+def test_open_set_handles_single_state_without_zero_division():
+    unknown_only = decode(
+        [Fragment(key=1, options=(), notes=NOTES)],
+        switch=1.0,
+        temperature=0.02,
+        unknown_score=0.62,
+    )[0]
+    assert unknown_only.winner_kind == "unknown"
+    assert unknown_only.chosen is None
+    assert unknown_only.probabilities == {}
+    assert unknown_only.unknown_probability == pytest.approx(1.0)
+    assert unknown_only.technique_probability == 0.0
+
+    tech_only = decode(
+        [Fragment(key=1, options=(), notes=NOTES, pinned_non_repertoire="technique")],
+        switch=1.0,
+        temperature=0.02,
+        unknown_score=None,
+    )[0]
+    assert tech_only.winner_kind == "technique"
+    assert tech_only.chosen is None
+    assert tech_only.probabilities == {}
+    assert tech_only.technique_probability == pytest.approx(1.0)
+
+
+def test_open_set_unknown_protects_unfamiliar_middle_segment():
+    beliefs = decode(
+        [
+            fragment(1, **{"2": 0.95, "3": 0.10}),
+            fragment(2, **{"2": 0.35, "3": 0.25}),
+            fragment(3, **{"2": 0.95, "3": 0.10}),
+        ],
+        switch=0.10,
+        temperature=0.02,
+        unknown_score=0.62,
+    )
+    assert beliefs[0].winner_kind == "repertoire" and beliefs[0].chosen == 2
+    assert beliefs[1].winner_kind == "unknown" and beliefs[1].chosen is None
+    assert beliefs[2].winner_kind == "repertoire" and beliefs[2].chosen == 2
+
+
+def test_exact_ties_break_against_auto_claiming_repertoire():
+    tied_unknown = decode(
+        [fragment(1, **{"2": 0.62})],
+        switch=0.10,
+        temperature=0.02,
+        unknown_score=0.62,
+    )[0]
+    assert tied_unknown.winner_kind == "unknown"
+    assert tied_unknown.chosen is None
+    assert band(tied_unknown, auto_probability=0.99, prompt_probability=0.4, min_notes=NOTES) == "none"
+
+    tied_tech = decode(
+        [Fragment(key=1, options=(Option(2, 0.80),), notes=NOTES, technique_score=0.80)],
+        switch=0.10,
+        temperature=0.02,
+        unknown_score=0.50,
+    )[0]
+    assert tied_tech.winner_kind == "technique"
+    assert tied_tech.chosen is None
+    assert band(tied_tech, auto_probability=0.99, prompt_probability=0.4, min_notes=NOTES) == "none"
+
+
+def test_technique_state_and_pin_in_sequence():
+    beliefs = decode(
+        [
+            Fragment(key=1, options=(), notes=NOTES, pinned_non_repertoire="technique"),
+            Fragment(
+                key=2,
+                options=(Option(2, 0.72), Option(3, 0.20)),
+                notes=NOTES,
+                technique_score=0.90,
+            ),
+            Fragment(
+                key=3,
+                options=(Option(2, 0.95), Option(3, 0.10)),
+                notes=NOTES,
+                technique_score=0.20,
+            ),
+        ],
+        switch=0.10,
+        temperature=0.02,
+        unknown_score=0.62,
+    )
+    assert beliefs[0].winner_kind == "technique"
+    assert beliefs[0].technique_probability == pytest.approx(1.0)
+    assert beliefs[0].chosen is None
+
+    assert beliefs[1].winner_kind == "technique"
+    assert beliefs[1].technique_probability > 0.99
+    assert beliefs[1].chosen is None
+    assert band(beliefs[1], auto_probability=0.99, prompt_probability=0.5, min_notes=NOTES) == "none"
+
+    assert beliefs[2].winner_kind == "repertoire"
+    assert beliefs[2].chosen == 2
+    assert set(beliefs[2].probabilities) == {2, 3}
+    total = (
+        sum(beliefs[2].probabilities.values())
+        + beliefs[2].unknown_probability
+        + beliefs[2].technique_probability
+    )
+    assert total == pytest.approx(1.0)
+
+
+def test_band_counts_only_real_repertoire_pieces():
+    # Even with 3 HMM states (1 repertoire + UNKNOWN + TECHNIQUE), len(probabilities) is 1,
+    # so `band()` refuses to auto-write and caps at `suggest`.
+    belief = decode(
+        [
+            Fragment(
+                key=1,
+                options=(Option(7, 0.98),),
+                notes=NOTES,
+                technique_score=0.10,
+            )
+        ],
+        switch=0.10,
+        temperature=0.02,
+        unknown_score=0.62,
+    )[0]
+    assert len(belief.probabilities) == 1
+    assert belief.winner_kind == "repertoire"
+    assert belief.confidence > 0.99
+    assert band(belief, auto_probability=0.99, prompt_probability=0.5, min_notes=NOTES) == "suggest"

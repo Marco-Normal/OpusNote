@@ -31,6 +31,11 @@ from .models import (
     VelocitySpan,
 )
 from .store import _database_name, _round, _today, _utc_offset_minutes_now
+from .store_core import (
+    active_sitting_sql,
+    effective_sitting_duration_ms_sql,
+    non_ignored_note_sql,
+)
 
 #: Notes this close together are one attack — a chord, or a chord rolled by less than a
 #: fortieth of a second. Wide enough for a roll, far narrower than a deliberate run.
@@ -63,7 +68,22 @@ def _signature(conn: sqlite3.Connection, since: str, offset: int, days: int) -> 
     sittings = conn.execute(
         "SELECT COUNT(*), COALESCE(MAX(id), 0) FROM sittings WHERE local_date >= ?", (since,)
     ).fetchone()
-    return (since, offset, days, int(notes[0]), int(notes[1]), int(sittings[0]), int(sittings[1]))
+    ignored = conn.execute(
+        "SELECT COUNT(*), COALESCE(MAX(id), 0), COALESCE(SUM(end_ms - start_ms), 0)"
+        " FROM segments WHERE disposition = 'ignored'"
+    ).fetchone()
+    return (
+        since,
+        offset,
+        days,
+        int(notes[0]),
+        int(notes[1]),
+        int(sittings[0]),
+        int(sittings[1]),
+        int(ignored[0]),
+        int(ignored[1]),
+        int(ignored[2]),
+    )
 
 
 def portrait(
@@ -83,7 +103,8 @@ def portrait(
     )
     today = _today()
     since = (today - timedelta(days=days - 1)).isoformat()
-    window = "SELECT id FROM sittings WHERE local_date >= ?"
+    active_s = active_sitting_sql("s")
+    window = f"SELECT s.id FROM sittings s WHERE s.local_date >= ? AND {active_s}"
     database = _database_name(conn)
     signature = _signature(conn, since, assumed_offset, days)
     cached = _PORTRAITS.get(database)
@@ -91,8 +112,10 @@ def portrait(
         return cached[1]
 
     sitting_rows = conn.execute(
-        "SELECT id, started_ms, ended_ms, local_date, tz_offset_minutes"
-        " FROM sittings WHERE local_date >= ? ORDER BY started_ms, id",
+        f"SELECT s.id, s.started_ms, s.ended_ms, s.local_date, s.tz_offset_minutes,"
+        f" {effective_sitting_duration_ms_sql('s')} AS active_ms"
+        f" FROM sittings s WHERE s.local_date >= ? AND {active_s}"
+        f" ORDER BY s.started_ms, s.id",
         (since,),
     ).fetchall()
     offsets = {
@@ -103,14 +126,16 @@ def portrait(
         )
         for row in sitting_rows
     }
-    minutes = sum((int(row["ended_ms"]) - int(row["started_ms"])) for row in sitting_rows)
+    minutes = sum(int(row["active_ms"]) for row in sitting_rows)
     minutes = max(minutes, 0) / 60_000.0
 
     # One scan for both histograms: the pair (pitch, velocity) is at most a few thousand
     # rows, and folding it here is cheaper than asking the note table the same question twice.
     histogram = conn.execute(
-        f"SELECT pitch, velocity, COUNT(*) AS notes FROM note_events"
-        f" WHERE sitting_id IN ({window}) GROUP BY pitch, velocity",
+        f"SELECT e.pitch, e.velocity, COUNT(*) AS notes FROM note_events e"
+        f" WHERE e.sitting_id IN ({window})"
+        f"   AND {non_ignored_note_sql('e')}"
+        f" GROUP BY e.pitch, e.velocity",
         (since,),
     ).fetchall()
     pitches: dict[int, int] = collections.Counter()
@@ -203,9 +228,10 @@ def _touch(velocities, sitting_rows, offsets, since, conn, origin):
     # Per sitting rather than per note: the mean, weighted by that sitting's note count, is
     # the same number, and 72 rows is a cheaper way to get it than 1 000 000.
     per_sitting = conn.execute(
-        f"SELECT sitting_id, AVG(velocity) AS mean, COUNT(*) AS notes FROM note_events"
-        f" WHERE sitting_id IN (SELECT id FROM sittings WHERE local_date >= ?)"
-        f" GROUP BY sitting_id",
+        f"SELECT e.sitting_id, AVG(e.velocity) AS mean, COUNT(*) AS notes FROM note_events e"
+        f" WHERE e.sitting_id IN (SELECT s.id FROM sittings s WHERE s.local_date >= ? AND {active_sitting_sql('s')})"
+        f"   AND {non_ignored_note_sql('e')}"
+        f" GROUP BY e.sitting_id",
         (since,),
     ).fetchall()
     mean_by_sitting = {int(row["sitting_id"]): (float(row["mean"]), int(row["notes"])) for row in per_sitting}
@@ -263,12 +289,13 @@ def _attacks(conn: sqlite3.Connection, since: str, window: str, minutes: float):
     row = conn.execute(
         f"""
         WITH lagged AS (
-            SELECT sitting_id, onset_ms, pitch,
-                   onset_ms - LAG(onset_ms) OVER (
-                       PARTITION BY sitting_id ORDER BY onset_ms, pitch
+            SELECT e.sitting_id, e.onset_ms, e.pitch,
+                   e.onset_ms - LAG(e.onset_ms) OVER (
+                       PARTITION BY e.sitting_id ORDER BY e.onset_ms, e.pitch
                    ) AS gap
-            FROM note_events
-            WHERE sitting_id IN ({window})
+            FROM note_events e
+            WHERE e.sitting_id IN ({window})
+              AND {non_ignored_note_sql('e')}
         ), flagged AS (
             SELECT sitting_id, onset_ms, pitch,
                    CASE WHEN gap IS NULL OR gap > {ATTACK_WINDOW_MS} THEN 1 ELSE 0 END AS starts

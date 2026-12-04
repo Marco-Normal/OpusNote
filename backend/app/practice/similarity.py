@@ -51,6 +51,7 @@ from functools import cached_property, lru_cache
 from operator import mul
 from typing import Iterable, Mapping, Sequence
 
+from . import shingles
 from .metrics import attacks, median_tempo
 from .sessionize import Note
 
@@ -651,3 +652,34 @@ def identify(
         return Identification(tuple(candidates), "auto", "confident match")
 
     return Identification(tuple(candidates), "suggest", "worth a look")
+
+
+def technique_similarity(
+    segment: Fingerprint,
+    segment_features: Mapping | None,
+    technique_examples: Sequence[tuple[Fingerprint, Mapping]],
+    *,
+    idf_weights: Mapping | None = None,
+    weights: Weights = DEFAULT_WEIGHTS,
+    containment_weight: float = 0.0,
+) -> float | None:
+    """Best similarity of ``segment`` against unpooled ``technique`` examples.
+
+    Returns ``None`` when ``technique_examples`` is empty. Otherwise takes the maximum
+    global similarity via ``compare`` and, when ``containment_weight > 0`` with both
+    ``segment_features`` and repertoire ``idf_weights``, blends in the maximum local
+    shingle containment across the examples.
+    """
+    if not technique_examples:
+        return None
+    global_sim = max(
+        compare(segment, fp, weights=weights)[0] for fp, _feat in technique_examples
+    )
+    if containment_weight > 0.0 and segment_features and idf_weights:
+        local_sim = max(
+            shingles.containment(segment_features, feat, idf_weights)
+            for _fp, feat in technique_examples
+        )
+        return (1.0 - containment_weight) * global_sim + containment_weight * local_sim
+    return global_sim
+

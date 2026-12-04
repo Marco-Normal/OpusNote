@@ -1293,3 +1293,221 @@ def test_the_calendar_still_answers_exactly_its_window(fresh_db, conn, client) -
             assert (prose.written_minutes, prose.written_entries) == (20.0, 1), (
                 "a day with prose and no notes must still appear in the window"
             )
+
+
+# --- segment dispositions -------------------------------------------------
+
+
+def test_set_disposition_enforces_mutual_exclusivity_and_preserves_notes(fresh_db, client) -> None:
+    sitting_id = _prepared()
+    segments = store.ensure_segments(sitting_id, now_ms=LATER_MS)
+    seg_id = segments[0].id
+    piece_id = _piece(client, "Etude")
+    store.assign_piece(seg_id, piece_id)
+
+    after = store.set_disposition(seg_id, "technique")
+    assert after[0].disposition == "technique"
+    assert after[0].piece_id is None
+    assert after[0].confidence is None
+    assert after[0].identified_by == "manual"
+    assert after[0].note_count == 3
+    assert store.sitting_detail(sitting_id, now_ms=LATER_MS).note_count == 3
+
+    # Re-assigning a piece clears disposition via _settle_label.
+    reassigned = store.assign_piece(seg_id, piece_id)
+    assert reassigned[0].piece_id == piece_id
+    assert reassigned[0].disposition is None
+
+
+def test_set_disposition_records_rejection_for_similarity_guess(fresh_db, client) -> None:
+    sitting_id = _prepared()
+    seg_id = store.ensure_segments(sitting_id, now_ms=LATER_MS)[0].id
+    piece_id = _piece(client, "Nocturne")
+
+    conn = connect()
+    try:
+        conn.execute(
+            "UPDATE segments SET piece_id = ?, confidence = 0.87, identified_by = 'similarity'"
+            " WHERE id = ?",
+            (piece_id, seg_id),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    after = store.set_disposition(seg_id, "ignored")
+    assert after[0].disposition == "ignored"
+    assert after[0].piece_id is None
+    assert after[0].identified_by == "manual"
+
+    conn = connect()
+    try:
+        outcomes = [
+            dict(row)
+            for row in conn.execute(
+                "SELECT segment_id, guessed_piece_id, resolved_piece_id, action, accepted, score"
+                " FROM identification_outcomes"
+            )
+        ]
+    finally:
+        conn.close()
+    assert outcomes == [
+        {
+            "segment_id": seg_id,
+            "guessed_piece_id": piece_id,
+            "resolved_piece_id": None,
+            "action": "rejected",
+            "accepted": 0,
+            "score": 0.87,
+        }
+    ]
+
+
+def test_set_disposition_ignored_clears_offered_kind_only_and_clear_restores_identified_by(
+    fresh_db,
+) -> None:
+    sitting_id = store.ingest(batch(phrase_offsets(0, 8) + phrase_offsets(30_000, 8))).sitting_id
+    segments = store.ensure_segments(sitting_id, now_ms=LATER_MS)
+    offered_id, manual_id = segments[0].id, segments[1].id
+
+    conn = connect()
+    try:
+        conn.execute(
+            "INSERT INTO workouts (started_ms, ended_ms, local_date)"
+            " VALUES (100, 200, '2023-11-15')"
+        )
+        conn.execute(
+            "UPDATE segments SET practice_kind = 'section', practice_kind_basis = 'offered'"
+            " WHERE id = ?",
+            (offered_id,),
+        )
+        conn.execute(
+            "UPDATE segments SET practice_kind = 'memory', practice_kind_basis = 'manual',"
+            " workout_id = 1, source = 'sight_reading', identified_by = 'workout'"
+            " WHERE id = ?",
+            (manual_id,),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    after_offered = {s.id: s for s in store.set_disposition(offered_id, "ignored")}
+    assert after_offered[offered_id].practice_kind is None
+    assert after_offered[offered_id].practice_kind_basis is None
+
+    after_manual = {s.id: s for s in store.set_disposition(manual_id, "ignored")}
+    assert after_manual[manual_id].practice_kind == "memory"
+    assert after_manual[manual_id].practice_kind_basis == "manual"
+    assert after_manual[manual_id].identified_by == "manual"
+
+    cleared_plain = {s.id: s for s in store.set_disposition(offered_id, None)}
+    assert cleared_plain[offered_id].disposition is None
+    assert cleared_plain[offered_id].identified_by is None
+
+    cleared_workout = {s.id: s for s in store.set_disposition(manual_id, None)}
+    assert cleared_workout[manual_id].disposition is None
+    assert cleared_workout[manual_id].identified_by == "workout"
+
+
+def test_split_merge_and_resegment_with_disposition_and_high_inheritance(
+    fresh_db, client
+) -> None:
+    sitting_id = _prepared()
+    seg_id = store.ensure_segments(sitting_id, now_ms=LATER_MS)[0].id
+    store.set_disposition(seg_id, "technique")
+
+    # Resegment guard blocks without confirmation when a segment carries disposition.
+    with pytest.raises(store.ConfirmationRequired):
+        store.resegment_sitting(sitting_id, now_ms=LATER_MS)
+
+    # Split copies disposition to right half.
+    halves = store.split_segment(seg_id, 700)
+    assert [s.disposition for s in halves] == ["technique", "technique"]
+    assert [s.identified_by for s in halves] == ["manual", "manual"]
+
+    # Merge preserves disposition when neither carries piece_id.
+    merged = store.merge_segments(halves[0].id, halves[1].id)
+    assert len(merged) == 1
+    assert merged[0].disposition == "technique"
+
+    # Merge keeps piece_id over disposition (mutually exclusive) and inherits source/workout_id from high.
+    halves = store.split_segment(merged[0].id, 700)
+    left_id, right_id = halves[0].id, halves[1].id
+    piece_id = _piece(client, "Prelude")
+    store.assign_piece(right_id, piece_id)
+    merged_piece = store.merge_segments(left_id, right_id)
+    assert merged_piece[0].piece_id == piece_id
+    assert merged_piece[0].disposition is None
+    assert merged_piece[0].source == "repertoire"
+
+    # Pre-existing bug fix: high workout segment inherits source & workout_id onto low.
+    halves2 = store.split_segment(merged_piece[0].id, 700)
+    l2, r2 = halves2[0].id, halves2[1].id
+    store.assign_piece(l2, None)
+    conn = connect()
+    try:
+        conn.execute(
+            "INSERT INTO workouts (started_ms, ended_ms, local_date)"
+            " VALUES (100, 200, '2023-11-15')"
+        )
+        workout_id = int(conn.execute("SELECT MAX(id) FROM workouts").fetchone()[0])
+        conn.execute(
+            "UPDATE segments SET piece_id = NULL, source = NULL, workout_id = NULL,"
+            " identified_by = NULL WHERE id = ?",
+            (l2,),
+        )
+        conn.execute(
+            "UPDATE segments SET piece_id = NULL, source = 'sight_reading', workout_id = ?,"
+            " identified_by = 'workout' WHERE id = ?",
+            (workout_id, r2),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    merged_workout = store.merge_segments(l2, r2)
+    assert merged_workout[0].source == "sight_reading"
+    assert merged_workout[0].workout_id == workout_id
+    assert merged_workout[0].identified_by == "workout"
+
+
+def test_offer_practice_kinds_and_passages_exclude_dispositions(fresh_db) -> None:
+    # Two 8-note segments, each with 3 restart gaps (> 3s) so offer_practice_kinds would offer 'section'.
+    offsets = [0, 3_500, 7_000, 10_500, 11_000, 11_500, 12_000, 12_500]
+    sitting_id = store.ingest(batch(offsets + [60_000 + o for o in offsets])).sitting_id
+    segments = store.ensure_segments(sitting_id, now_ms=LATER_MS)
+    assert len(segments) == 2
+
+    # Clear offers and mark segment 0 as technique, segment 1 as ignored.
+    conn = connect()
+    try:
+        conn.execute(
+            "UPDATE segments SET practice_kind = NULL, practice_kind_basis = NULL"
+            " WHERE sitting_id = ?",
+            (sitting_id,),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    store.set_disposition(segments[0].id, "technique")
+    store.set_disposition(segments[1].id, "ignored")
+
+    conn = connect()
+    try:
+        written = store.offer_practice_kinds(conn, sitting_id)
+        conn.commit()
+    finally:
+        conn.close()
+    assert written == 0
+
+    # Both excluded -> no passages derived.
+    detail_excluded = store.sitting_detail(sitting_id, now_ms=LATER_MS, materialise=False)
+    assert detail_excluded.passages == []
+
+    # Clearing disposition invalidates _PASSAGES cache key and includes the segment again.
+    store.set_disposition(segments[0].id, None)
+    detail_one = store.sitting_detail(sitting_id, now_ms=LATER_MS, materialise=False)
+    assert len(detail_one.passages) == 1
+    assert detail_one.passages[0].attempt_ids == [segments[0].id]
+

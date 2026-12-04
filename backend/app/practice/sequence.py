@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field
+from typing import Literal
 
 #: The score a piece gets when the matcher did not score it for a segment.
 #:
@@ -39,6 +40,9 @@ from dataclasses import dataclass, field
 #: only fires for a piece with no references at all — and such a piece is a possibility
 #: the model should be able to fall back to, not an impossible one.
 ABSENT_SCORE = 0.0
+
+#: Tolerance for breaking exact (or floating-point ULP) ties against repertoire.
+_TIE_EPS = 1e-12
 
 
 @dataclass(frozen=True)
@@ -59,6 +63,10 @@ class Fragment:
     #: How many notes the segment held. A segment below the matcher's floor is never
     #: guessed at, and that rule survives the sequence pass.
     notes: int = 0
+    #: Best similarity to unpooled ``disposition = 'technique'`` references, if any.
+    technique_score: float | None = None
+    #: Hard non-repertoire anchor when the player already marked this segment.
+    pinned_non_repertoire: Literal["technique"] | None = None
 
 
 @dataclass(frozen=True)
@@ -66,13 +74,19 @@ class Belief:
     """What the sequence says about one segment."""
 
     key: int
-    #: Piece id to the posterior probability the sitting was on it here. Sums to 1.
+    #: Piece id to the posterior probability the sitting was on it here. Keyed strictly
+    #: by real repertoire ``piece_id``s; non-repertoire mass lives on the fields below.
     probabilities: dict[int, float] = field(default_factory=dict)
     notes: int = 0
+    unknown_probability: float = 0.0
+    technique_probability: float = 0.0
+    winner_kind: Literal["repertoire", "unknown", "technique"] | None = None
 
     @property
     def chosen(self) -> int | None:
         """The piece the sequence picks, or ``None`` when there was nothing to pick."""
+        if self.winner_kind in ("unknown", "technique"):
+            return None
         if not self.probabilities:
             return None
         # Smallest piece id wins a tie, matching `similarity.rank`'s own tie-break.
@@ -108,11 +122,39 @@ def _logsumexp(values: list[float]) -> float:
     return top + math.log(math.fsum(math.exp(value - top) for value in values))
 
 
+def _winner_kind(
+    probabilities: dict[int, float],
+    *,
+    unknown_prob: float | None,
+    technique_prob: float | None,
+) -> Literal["repertoire", "unknown", "technique"] | None:
+    best_rep = max(probabilities.values(), default=None)
+    best_non_rep: tuple[Literal["unknown", "technique"], float] | None = None
+    if unknown_prob is not None and technique_prob is not None:
+        if technique_prob > unknown_prob + _TIE_EPS:
+            best_non_rep = ("technique", technique_prob)
+        else:
+            best_non_rep = ("unknown", unknown_prob)
+    elif unknown_prob is not None:
+        best_non_rep = ("unknown", unknown_prob)
+    elif technique_prob is not None:
+        best_non_rep = ("technique", technique_prob)
+
+    if best_non_rep is None:
+        return "repertoire" if best_rep is not None else None
+    if best_rep is None:
+        return best_non_rep[0]
+    if best_non_rep[1] >= best_rep - _TIE_EPS:
+        return best_non_rep[0]
+    return "repertoire"
+
+
 def decode(
     fragments: list[Fragment],
     *,
     switch: float,
     temperature: float,
+    unknown_score: float | None = None,
 ) -> list[Belief]:
     """Posterior probability of every piece at every position of one sitting.
 
@@ -123,6 +165,13 @@ def decode(
 
     ``temperature`` scales the matcher's scores into log-likelihoods. A low temperature
     trusts each segment's own comparison; a high one lets the sequence overrule it.
+
+    When ``unknown_score`` is ``None`` and no fragment carries a ``technique_score`` or
+    ``pinned_non_repertoire``, decoding stays strictly closed-set over repertoire pieces.
+    Otherwise, ``UNKNOWN`` (with constant emission ``unknown_score``) and/or ``TECHNIQUE``
+    (when any fragment has a ``technique_score`` or ``pinned_non_repertoire == 'technique'``)
+    compete alongside repertoire pieces while ``Belief.probabilities`` remains strictly keyed
+    by real repertoire ``piece_id``s.
 
     The fragments must be in playing order. A fragment with no options is a position the
     matcher had nothing to say about: it emits a flat distribution, so its answer comes
@@ -135,30 +184,72 @@ def decode(
     if not fragments:
         return []
 
+    unknown_active = unknown_score is not None
+    technique_active = any(
+        fragment.technique_score is not None
+        or fragment.pinned_non_repertoire == "technique"
+        for fragment in fragments
+    )
+    open_set = unknown_active or technique_active
+
     pieces = sorted({option.piece_id for fragment in fragments for option in fragment.options})
-    if not pieces:
-        return [Belief(fragment.key, {}, fragment.notes) for fragment in fragments]
-    if len(pieces) == 1:
-        # Nothing to be a sequence about: one piece scores, one piece can be meant.
-        return [Belief(fragment.key, {pieces[0]: 1.0}, fragment.notes) for fragment in fragments]
+    if not open_set:
+        if not pieces:
+            return [Belief(fragment.key, {}, fragment.notes) for fragment in fragments]
+        if len(pieces) == 1:
+            # Nothing to be a sequence about: one piece scores, one piece can be meant.
+            return [
+                Belief(
+                    fragment.key,
+                    {pieces[0]: 1.0},
+                    fragment.notes,
+                    winner_kind="repertoire",
+                )
+                for fragment in fragments
+            ]
 
     index = {piece: position for position, piece in enumerate(pieces)}
-    count = len(pieces)
-    stay = math.log1p(-switch) if switch < 1 else -math.inf
-    move = math.log(switch / (count - 1))
+    repertoire_count = len(pieces)
+    count = repertoire_count
+    unknown_index: int | None = None
+    technique_index: int | None = None
+    if unknown_active:
+        unknown_index = count
+        count += 1
+    if technique_active:
+        technique_index = count
+        count += 1
+
+    if count == 1:
+        stay = 0.0
+        move = -math.inf
+    else:
+        stay = math.log1p(-switch) if switch < 1 else -math.inf
+        move = math.log(switch / (count - 1))
 
     emissions: list[list[float]] = []
     for fragment in fragments:
+        if fragment.pinned_non_repertoire == "technique":
+            assert technique_index is not None
+            emissions.append(
+                [0.0 if state == technique_index else -math.inf for state in range(count)]
+            )
+            continue
         scores = [ABSENT_SCORE] * count
         for option in fragment.options:
             scores[index[option.piece_id]] = option.score
+        if unknown_index is not None:
+            assert unknown_score is not None
+            scores[unknown_index] = unknown_score
+        if technique_index is not None and fragment.technique_score is not None:
+            scores[technique_index] = fragment.technique_score
         # Shifted per position: the posterior is invariant to a constant added to every
-        # piece's emission at one position, and the shift keeps the exponentials small.
+        # state's emission at one position, and the shift keeps the exponentials small.
         top = max(scores)
         emissions.append([(score - top) / temperature for score in scores])
 
     # Forward: alpha[t][j] is the log-probability of the first t + 1 segments ending with
-    # piece j at position t, having summed over every path to get there.
+    # state j at position t, having summed over every path to get there.
     alpha: list[list[float]] = [list(emissions[0])]
     for emission in emissions[1:]:
         previous = alpha[-1]
@@ -197,17 +288,34 @@ def decode(
     beliefs: list[Belief] = []
     for position, fragment in enumerate(fragments):
         log_posterior = [
-            alpha[position][piece] + beta[position][piece] for piece in range(count)
+            alpha[position][state] + beta[position][state] for state in range(count)
         ]
         normaliser = _logsumexp(log_posterior)
         if normaliser == -math.inf:  # pragma: no cover - unreachable with a finite cost
-            probabilities = {piece: 1.0 / count for piece in pieces}
+            posterior = [1.0 / count] * count
         else:
-            probabilities = {
-                pieces[piece]: math.exp(log_posterior[piece] - normaliser)
-                for piece in range(count)
-            }
-        beliefs.append(Belief(fragment.key, probabilities, fragment.notes))
+            posterior = [
+                math.exp(log_posterior[state] - normaliser) for state in range(count)
+            ]
+        probabilities = {
+            pieces[state]: posterior[state] for state in range(repertoire_count)
+        }
+        unknown_prob = posterior[unknown_index] if unknown_index is not None else 0.0
+        technique_prob = posterior[technique_index] if technique_index is not None else 0.0
+        beliefs.append(
+            Belief(
+                key=fragment.key,
+                probabilities=probabilities,
+                notes=fragment.notes,
+                unknown_probability=unknown_prob,
+                technique_probability=technique_prob,
+                winner_kind=_winner_kind(
+                    probabilities,
+                    unknown_prob=unknown_prob if unknown_index is not None else None,
+                    technique_prob=technique_prob if technique_index is not None else None,
+                ),
+            )
+        )
     return beliefs
 
 
@@ -231,6 +339,8 @@ def band(
             "expected 0 <= prompt_probability <= auto_probability <= 1, got "
             f"{prompt_probability} and {auto_probability}"
         )
+    if belief.winner_kind in ("unknown", "technique"):
+        return "none"
     if belief.chosen is None or belief.notes < min_notes:
         return "none"
     if len(belief.probabilities) < 2:

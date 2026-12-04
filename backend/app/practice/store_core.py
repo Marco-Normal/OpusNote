@@ -40,11 +40,49 @@ CLOSE_LOOKBACK_MS = 60 * 60 * 1000
 
 
 #: The columns every identification query needs.
-_SEGMENT_COLUMNS = "g.id, g.sitting_id, g.start_ms, g.end_ms, g.piece_id, g.identified_by"
+_SEGMENT_COLUMNS = (
+    "g.id, g.sitting_id, g.start_ms, g.end_ms, g.piece_id, g.identified_by, g.disposition"
+)
 
 
 #: Identification states that need no further question: a person has decided.
 _SETTLED = ("manual", "workout")
+
+
+def active_sitting_sql(alias: str = "s") -> str:
+    """SQL predicate matching sittings that are NOT all-ignored.
+
+    A sitting with 0 segments remains visible; a sitting that has segments is
+    excluded only when every segment in it carries ``disposition = 'ignored'``.
+    """
+    return (
+        f"(NOT EXISTS (SELECT 1 FROM segments _ig_all WHERE _ig_all.sitting_id = {alias}.id)"
+        f" OR EXISTS (SELECT 1 FROM segments _ig_act WHERE _ig_act.sitting_id = {alias}.id"
+        f" AND (_ig_act.disposition IS NULL OR _ig_act.disposition <> 'ignored')))"
+    )
+
+
+def effective_sitting_duration_ms_sql(alias: str = "s") -> str:
+    """SQL expression for a sitting's active duration in ms (Q3=A).
+
+    Equals ``max(0, (ended_ms - started_ms) - sum(ignored segment durations))``.
+    """
+    return (
+        f"MAX(0, ({alias}.ended_ms - {alias}.started_ms) - COALESCE(("
+        f"SELECT SUM(MAX(0, _ig_dur.end_ms - _ig_dur.start_ms)) FROM segments _ig_dur"
+        f" WHERE _ig_dur.sitting_id = {alias}.id AND _ig_dur.disposition = 'ignored'"
+        f"), 0))"
+    )
+
+
+def non_ignored_note_sql(alias: str = "e") -> str:
+    """SQL predicate excluding notes whose onset falls within an ignored segment."""
+    return (
+        f"NOT EXISTS (SELECT 1 FROM segments _ig_seg"
+        f" WHERE _ig_seg.sitting_id = {alias}.sitting_id"
+        f" AND _ig_seg.disposition = 'ignored'"
+        f" AND {alias}.onset_ms BETWEEN _ig_seg.start_ms AND _ig_seg.end_ms)"
+    )
 
 
 @dataclass(frozen=True)
@@ -364,7 +402,9 @@ def list_sittings(limit: int = 20, db_path: Path | None = None) -> list[SittingS
         conn.close()
 
 
-def list_sittings_conn(conn: sqlite3.Connection, limit: int) -> list[SittingSummary]:
+def list_sittings_conn(
+    conn: sqlite3.Connection, limit: int, *, include_ignored: bool = False
+) -> list[SittingSummary]:
     """``list_sittings`` for a caller that already holds a connection.
 
     The rows are chosen *first*, then counted, and both halves of that matter.
@@ -380,12 +420,25 @@ def list_sittings_conn(conn: sqlite3.Connection, limit: int) -> list[SittingSumm
     list does not return, the work went 660 → 1,857 VM steps. Materialising the limited set into
     a CTE first is what makes the limit load-bearing — 686 → 686 on the same fixture.
     """
+    where_clause = "" if include_ignored else f"WHERE {active_sitting_sql('s')}"
+    note_filter = "" if include_ignored else f" AND {non_ignored_note_sql('e')}"
+    seg_filter = (
+        ""
+        if include_ignored
+        else " AND (g.disposition IS NULL OR g.disposition <> 'ignored')"
+    )
+    duration_expr = (
+        "(r.ended_ms - r.started_ms) / 1000.0"
+        if include_ignored
+        else f"{effective_sitting_duration_ms_sql('r')} / 1000.0"
+    )
     rows = conn.execute(
-        """
+        f"""
         WITH recent AS MATERIALIZED (
-            SELECT id, started_at, ended_at, local_date, source, started_ms, ended_ms
-            FROM sittings
-            ORDER BY started_ms DESC
+            SELECT s.id, s.started_at, s.ended_at, s.local_date, s.source, s.started_ms, s.ended_ms
+            FROM sittings s
+            {where_clause}
+            ORDER BY s.started_ms DESC
             LIMIT ?
         )
         SELECT r.id,
@@ -393,9 +446,9 @@ def list_sittings_conn(conn: sqlite3.Connection, limit: int) -> list[SittingSumm
                r.ended_at,
                r.local_date,
                r.source,
-               (SELECT COUNT(*) FROM note_events e WHERE e.sitting_id = r.id) AS note_count,
-               (SELECT COUNT(*) FROM segments g WHERE g.sitting_id = r.id) AS segment_count,
-               (r.ended_ms - r.started_ms) / 1000.0 AS duration_s
+               (SELECT COUNT(*) FROM note_events e WHERE e.sitting_id = r.id{note_filter}) AS note_count,
+               (SELECT COUNT(*) FROM segments g WHERE g.sitting_id = r.id{seg_filter}) AS segment_count,
+               {duration_expr} AS duration_s
         FROM recent r
         ORDER BY r.started_ms DESC
         """,

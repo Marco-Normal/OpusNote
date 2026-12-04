@@ -1346,3 +1346,343 @@ def test_a_segment_two_pieces_explain_equally_is_offered_not_silenced(fresh_db) 
     assert segment.candidates, "and it must still be offered"
     assert segment.candidates[0].band == "suggest", segment.candidates[:1]
     assert "close" in (segment.candidates[0].reason or "")
+
+
+# --------------------------------------------------------------------------
+# Open-set UNKNOWN, TECHNIQUE, unified eligibility, and unified quality
+# --------------------------------------------------------------------------
+
+
+def test_open_set_unknown_suppresses_unfamiliar_sitting_even_above_prompt_floor(
+    fresh_db, monkeypatch
+) -> None:
+    """When UNKNOWN beats every repertoire piece, a score between prompt and unknown_score
+    is neither auto-written nor promoted to 'suggest'."""
+    distinct_library()
+    # Unfamiliar high chromatic/whole-tone run that shares little with PIECE_A or PIECE_C.
+    unfamiliar = [73, 75, 78, 80, 82, 85, 87, 90]
+    # Force autotag_unknown_score high enough to beat whatever weak match unfamiliar gets,
+    # while ensuring autotag_score_prompt is low enough that single-segment identify would
+    # otherwise say "suggest".
+    monkeypatch.setattr(
+        store,
+        "settings",
+        dataclasses.replace(
+            store.settings,
+            autotag_score_prompt=0.20,
+            autotag_unknown_score=0.95,
+        ),
+    )
+    sitting_id = make_sitting(10, [unfamiliar])
+    segment = store.sitting_detail(sitting_id).segments[0]
+    assert segment.piece_id is None
+    assert segment.disposition is None
+    assert segment.technique_suggested is False
+    assert segment.candidates, "ranked alternatives still exist for inspection"
+    assert segment.candidates[0].band == "none"
+
+
+def test_eligibility_is_unified_across_autotag_and_candidates(fresh_db) -> None:
+    """Manual, workout, similarity, disposed, and outcome-recorded segments are skipped
+    uniformly by `autotag_sitting`, `autotag_unlabelled`, and `candidates_for_sitting`."""
+    piece_a, _piece_b = distinct_library()
+    # Create a sitting with 5 identical PIECE_A segments that we place in each settled state.
+    sitting_id = make_sitting(10, [PIECE_A, PIECE_A, PIECE_A, PIECE_A, PIECE_A])
+    raw_segments = store.ensure_segments(sitting_id)
+    assert len(raw_segments) == 5
+
+    # Reset all 5 to blank first (ensure_segments ran autotag_sitting above).
+    conn = db.connect(settings.db_path)
+    try:
+        ids = [s.id for s in raw_segments]
+        conn.execute(
+            "UPDATE segments SET piece_id = NULL, confidence = NULL, identified_by = NULL,"
+            " disposition = NULL, workout_id = NULL WHERE sitting_id = ?",
+            (sitting_id,),
+        )
+        # 1: disposition set (even with identified_by NULL)
+        conn.execute("UPDATE segments SET disposition = 'technique' WHERE id = ?", (ids[0],))
+        # 2: identified_by = 'manual' (without piece_id, defensive guard)
+        conn.execute("UPDATE segments SET identified_by = 'manual' WHERE id = ?", (ids[1],))
+        # 3: workout_id <> 0 (without identified_by)
+        workout_id = int(
+            conn.execute(
+                "INSERT INTO workouts (started_ms, ended_ms, local_date, completed)"
+                " VALUES (1000, 2000, '2023-11-15', 1)"
+            ).lastrowid
+        )
+        conn.execute("UPDATE segments SET workout_id = ? WHERE id = ?", (workout_id, ids[2]))
+        # 4: identified_by = 'similarity' (without piece_id)
+        conn.execute("UPDATE segments SET identified_by = 'similarity' WHERE id = ?", (ids[3],))
+        # 5: identification_outcomes entry (dismissed)
+        conn.execute(
+            "INSERT INTO identification_outcomes (segment_id, action, accepted)"
+            " VALUES (?, 'dismissed', 0)",
+            (ids[4],),
+        )
+        conn.commit()
+
+        assert store.candidates_for_sitting(conn, sitting_id) == {}
+        assert store.autotag_sitting(conn, sitting_id).considered == 0
+    finally:
+        conn.close()
+
+    report = store.autotag_unlabelled()
+    assert report.considered == 0
+    assert report.assigned == 0
+    # None of the settled segments got overwritten with piece_a.
+    conn = db.connect(settings.db_path)
+    try:
+        assigned = conn.execute(
+            "SELECT COUNT(*) FROM segments WHERE sitting_id = ? AND piece_id = ?",
+            (sitting_id, piece_a),
+        ).fetchone()[0]
+    finally:
+        conn.close()
+    assert assigned == 0
+
+
+def test_ignored_segments_are_excluded_from_hmm_chain(fresh_db) -> None:
+    """An ignored segment in the middle of a sitting neither receives suggestions nor
+    interrupts repertoire context across it."""
+    piece_a, _piece_b = distinct_library()
+    mixed = [60, 62, 64, 65, 67, 48, 52, 55]
+    sitting_id = make_sitting(10, [PIECE_A, PIECE_C, mixed])
+    segments = store.ensure_segments(sitting_id)
+    assert len(segments) == 3
+
+    # Clear autotag labels and mark the middle segment (PIECE_C) as ignored.
+    conn = db.connect(settings.db_path)
+    try:
+        conn.execute(
+            "UPDATE segments SET piece_id = NULL, confidence = NULL, identified_by = NULL"
+            " WHERE sitting_id = ?",
+            (sitting_id,),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    store.set_disposition(segments[1].id, "ignored")
+
+    store.autotag_unlabelled()
+    detail = store.sitting_detail(sitting_id)
+    assert detail.segments[0].piece_id == piece_a
+    assert detail.segments[1].disposition == "ignored"
+    assert detail.segments[1].piece_id is None
+    assert detail.segments[1].candidates == []
+    assert detail.segments[1].technique_suggested is False
+    # With the ignored segment excluded from the chain, PIECE_A sits directly next to mixed
+    # and carries it past the auto threshold.
+    assert detail.segments[2].piece_id == piece_a
+
+
+def test_technique_winner_offers_technique_and_suppresses_repertoire_candidates(
+    fresh_db,
+) -> None:
+    """Under Q2=A, when TECHNIQUE wins in `sequence.decode()`, repertoire auto-tags and
+    candidates are suppressed, `segments.disposition` stays NULL, and `technique_suggested`
+    is True on `SegmentSummary` in `sitting_detail`."""
+    distinct_library()
+    # A chromatic scale exercise distinct from both PIECE_A and PIECE_C.
+    scale_exercise = [72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83]
+    tech_sitting = make_drill(5, scale_exercise, spacing_ms=150)
+    tech_seg_id = segment_of(tech_sitting)
+    store.set_disposition(tech_seg_id, "technique")
+
+    # Play the same exercise unlabelled alongside PIECE_A.
+    sitting_id = make_sitting(12, [PIECE_A, scale_exercise])
+    detail = store.sitting_detail(sitting_id)
+    repertoire_seg, tech_candidate_seg = detail.segments
+
+    assert repertoire_seg.piece_id is not None
+    assert repertoire_seg.technique_suggested is False
+
+    assert tech_candidate_seg.piece_id is None
+    assert tech_candidate_seg.disposition is None
+    assert tech_candidate_seg.identified_by is None
+    assert tech_candidate_seg.candidates == []
+    assert tech_candidate_seg.technique_suggested is True
+
+
+def test_pinned_technique_segment_anchors_adjacent_technique_without_writing_disposition(
+    fresh_db,
+) -> None:
+    """A pinned `disposition = 'technique'` segment anchors an adjacent technique segment in
+    the HMM chain and never leaks into `SegmentCandidate.piece_id`."""
+    distinct_library()
+    scale_a = [72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83]
+    ref_sitting = make_drill(5, scale_a, spacing_ms=150)
+    store.set_disposition(segment_of(ref_sitting), "technique")
+
+    sitting_id = make_sitting(12, [scale_a, scale_a])
+    segs = store.ensure_segments(sitting_id)
+    store.set_disposition(segs[0].id, "technique")
+
+    detail = store.sitting_detail(sitting_id)
+    pinned_seg, unlabelled_seg = detail.segments
+    assert pinned_seg.disposition == "technique"
+    assert pinned_seg.technique_suggested is False
+    assert unlabelled_seg.disposition is None
+    assert unlabelled_seg.piece_id is None
+    assert unlabelled_seg.candidates == []
+    assert unlabelled_seg.technique_suggested is True
+
+
+def test_identification_quality_uses_unified_sequence_verdict_and_calibration(
+    fresh_db, monkeypatch
+) -> None:
+    """`identification_quality()` must apply `_sequence_verdict` + `calibration.auto_probability`
+    with `pieces` strictly counting real repertoire pieces."""
+    piece_a, piece_b = two_pieces()
+    labelled_drill(0, PIECE_A, piece_a)
+    labelled_drill(1, PIECE_A, piece_a)
+    labelled_drill(2, PIECE_C, piece_b)
+    labelled_drill(3, PIECE_C, piece_b)
+
+    seen_pieces: list[int] = []
+
+    def refuse_auto(*, notes: int, pieces: int, base: float):
+        seen_pieces.append(pieces)
+        return None
+
+    monkeypatch.setattr(store.calibration, "auto_probability", refuse_auto, raising=True)
+
+    quality = store.identification_quality()
+    assert quality.evaluated == 4
+    assert seen_pieces == [2, 2, 2, 2]
+    assert quality.auto_attempted == 0, (
+        "calibration refusal must downgrade 'auto' to 'suggest' in quality report too"
+    )
+    assert quality.offered_attempted == 4
+    assert quality.offered_correct == 4
+
+
+def _make_timed_sitting(
+    index: int, segments: list[list[tuple[int, int]]], *, gap_ms: int = 30_000
+) -> int:
+    """One sitting of explicit ``(offset_ms, pitch)`` segments, supporting chords and tempos."""
+    base = BASE_MS + index * STEP_MS
+    events: list[WireNote] = []
+    cursor = 0
+    for timed_pitches in segments:
+        last_offset = 0
+        for offset_ms, pitch in timed_pitches:
+            events.append(
+                WireNote(
+                    epoch_ms=base + cursor + offset_ms,
+                    pitch=pitch,
+                    velocity=70,
+                    duration_ms=110,
+                    channel=0,
+                )
+            )
+            last_offset = max(last_offset, offset_ms)
+        cursor += last_offset + gap_ms
+    result = store.ingest(EventBatch(tz_offset_minutes=0, events=events))
+    assert result.sitting_id is not None
+    return result.sitting_id
+
+
+def _timed_piece(pitches: list[int], *, spacing_ms: int = 250) -> list[tuple[int, int]]:
+    return [(pos * spacing_ms, pitch) for pos, pitch in enumerate(pitches)]
+
+
+_NEGATIVE_CONTROLS: list[tuple[str, list[tuple[int, int]]]] = [
+    (
+        "random_playing",
+        [
+            (pos * 120, pitch)
+            for pos, pitch in enumerate(
+                [87, 89, 87, 95, 54, 53, 95, 90, 53, 42, 87, 68, 48, 41, 35, 80]
+            )
+        ],
+    ),
+    (
+        "chromatic_thirds",
+        [
+            (pos * 140, pitch)
+            for pos, base in enumerate(range(36, 49))
+            for pitch in (base, base + 3)
+        ],
+    ),
+    (
+        "f_sharp_major_scale",
+        [
+            (pos * 140, pitch)
+            for pos, pitch in enumerate(
+                [
+                    42, 44, 46, 47, 49, 51, 53, 54, 56, 58, 59, 61, 63, 65, 66,
+                    65, 63, 61, 59, 58, 56, 54, 53, 51, 49, 47, 46, 44, 42,
+                ]
+            )
+        ],
+    ),
+    (
+        "bb_minor_scale",
+        [
+            (pos * 140, pitch)
+            for pos, pitch in enumerate(
+                [
+                    46, 48, 49, 51, 53, 54, 56, 58, 60, 61, 63, 65, 66, 68, 70,
+                    68, 66, 65, 63, 61, 60, 58, 56, 54, 53, 51, 49, 48, 46,
+                ]
+            )
+        ],
+    ),
+]
+
+
+@pytest.mark.parametrize(("kind", "timed_notes"), _NEGATIVE_CONTROLS)
+def test_negative_controls_stay_untagged_standalone_under_calibrated_unknown_score(
+    fresh_db, kind: str, timed_notes: list[tuple[int, int]]
+) -> None:
+    """With shipped ``autotag_unknown_score``, standalone random playing, chromatic thirds,
+    and unfamiliar scales are neither auto-tagged nor offered as suggestions."""
+    distinct_library()
+    sitting_id = _make_timed_sitting(10, [timed_notes])
+    segment = store.sitting_detail(sitting_id).segments[0]
+    assert segment.piece_id is None, f"{kind} must not be auto-tagged"
+    assert segment.identified_by is None
+    assert segment.disposition is None
+    assert segment.technique_suggested is False
+    assert segment.candidates and segment.candidates[0].band == "none", (
+        f"{kind} must stay suppressed below UNKNOWN, got {segment.candidates[:1]}"
+    )
+
+
+@pytest.mark.parametrize(("kind", "timed_notes"), _NEGATIVE_CONTROLS)
+def test_negative_controls_inside_1piece_sitting_stay_untagged_while_piece_is_tagged(
+    fresh_db, kind: str, timed_notes: list[tuple[int, int]]
+) -> None:
+    """A negative control flanked by a repertoire piece in a 1-piece sitting is not
+    pulled into the surrounding piece, while the surrounding repertoire still tags."""
+    piece_a, _piece_b = distinct_library()
+    sitting_id = _make_timed_sitting(
+        10, [_timed_piece(PIECE_A), timed_notes, _timed_piece(PIECE_A)]
+    )
+    first, middle, third = store.sitting_detail(sitting_id).segments
+    assert first.piece_id == piece_a
+    assert third.piece_id == piece_a
+    assert middle.piece_id is None, f"{kind} in 1-piece sitting must not be auto-tagged"
+    assert middle.identified_by is None
+    assert middle.technique_suggested is False
+    assert middle.candidates and middle.candidates[0].band == "none"
+
+
+@pytest.mark.parametrize(("kind", "timed_notes"), _NEGATIVE_CONTROLS)
+def test_negative_controls_inside_multipiece_sitting_stay_untagged(
+    fresh_db, kind: str, timed_notes: list[tuple[int, int]]
+) -> None:
+    """In a multi-piece sitting, negative controls remain untagged while both repertoire
+    pieces around them are tagged to their respective pieces."""
+    piece_a, piece_b = distinct_library()
+    sitting_id = _make_timed_sitting(
+        10, [_timed_piece(PIECE_A), timed_notes, _timed_piece(PIECE_C)]
+    )
+    first, middle, third = store.sitting_detail(sitting_id).segments
+    assert first.piece_id == piece_a
+    assert third.piece_id == piece_b
+    assert middle.piece_id is None, f"{kind} in multi-piece sitting must not be auto-tagged"
+    assert middle.identified_by is None
+    assert middle.technique_suggested is False
+    assert middle.candidates and middle.candidates[0].band == "none"

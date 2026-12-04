@@ -20,6 +20,7 @@ from app.practice.similarity import (
     Example,
     Fingerprint,
     Weights,
+    compare,
     cosine,
     fingerprint,
     hand_overlap,
@@ -27,6 +28,7 @@ from app.practice.similarity import (
     interval_overlap,
     rank,
     register_overlap,
+    technique_similarity,
     tempo_proximity,
 )
 
@@ -510,3 +512,149 @@ def test_the_shipped_weights_keep_the_tempo_term_small():
     correct answers than it won. See tools/measure_autotag.py."""
     assert DEFAULT_WEIGHTS.pitch_class >= 0.70
     assert DEFAULT_WEIGHTS.tempo <= 0.15
+
+
+# --------------------------------------------------------------------------
+# Unpooled technique similarity
+# --------------------------------------------------------------------------
+
+
+def test_technique_similarity_returns_none_when_empty():
+    from app.practice import shingles
+
+    seg_notes = notes(PRIMARY)
+    seg_fp = fingerprint(seg_notes, attack_window_ms=WINDOW)
+    seg_feat = shingles.features(seg_notes)
+
+    assert technique_similarity(seg_fp, seg_feat, []) is None
+    assert (
+        technique_similarity(
+            seg_fp,
+            seg_feat,
+            (),
+            idf_weights={"dummy": 1.0},
+            containment_weight=0.5,
+        )
+        is None
+    )
+
+
+def test_technique_similarity_takes_max_global_score_across_examples():
+    from app.practice import shingles
+
+    scale_notes = notes([60, 62, 64, 65, 67, 69, 71, 72])
+    arpeggio_notes = notes([45, 48, 52, 57, 52, 48, 45, 48])
+    unrelated_notes = notes([36, 37, 42, 43, 48, 49, 54, 55])
+
+    query_fp = fingerprint(scale_notes, attack_window_ms=WINDOW)
+    query_feat = shingles.features(scale_notes)
+    examples = [
+        (fingerprint(unrelated_notes, attack_window_ms=WINDOW), shingles.features(unrelated_notes)),
+        (fingerprint(arpeggio_notes, attack_window_ms=WINDOW), shingles.features(arpeggio_notes)),
+        (fingerprint(scale_notes, attack_window_ms=WINDOW), shingles.features(scale_notes)),
+    ]
+
+    score = technique_similarity(query_fp, query_feat, examples)
+    assert score == pytest.approx(1.0)
+
+    # Custom weights are forwarded to compare().
+    custom = Weights(pitch_class=0.5, tempo=0.5, register=0.0, hand=0.0, interval=0.0)
+    slow_query = fingerprint(notes([60, 62, 64, 65, 67, 69, 71, 72], spacing_ms=500), attack_window_ms=WINDOW)
+    expected = compare(slow_query, examples[2][0], weights=custom)[0]
+    assert technique_similarity(slow_query, None, examples, weights=custom) == pytest.approx(expected)
+
+
+def test_technique_similarity_falls_back_to_global_without_features_or_idf():
+    from app.practice import shingles
+
+    scale_notes = notes([60, 62, 64, 65, 67, 69, 71, 72])
+    other_notes = notes([45, 48, 52, 55, 57, 60, 48, 52])
+    query_fp = fingerprint(scale_notes, attack_window_ms=WINDOW)
+    query_feat = shingles.features(scale_notes)
+    examples = [
+        (fingerprint(other_notes, attack_window_ms=WINDOW), shingles.features(other_notes)),
+        (fingerprint(scale_notes, attack_window_ms=WINDOW), shingles.features(scale_notes)),
+    ]
+    global_only = technique_similarity(query_fp, None, examples, containment_weight=0.0)
+    assert global_only == pytest.approx(1.0)
+
+    # Even with containment_weight > 0, missing segment_features or missing/empty idf_weights
+    # must fall back cleanly to global_sim without scaling it down.
+    assert (
+        technique_similarity(
+            query_fp, None, examples, idf_weights={"k": 1.0}, containment_weight=0.35
+        )
+        == pytest.approx(global_only)
+    )
+    assert (
+        technique_similarity(
+            query_fp, query_feat, examples, idf_weights=None, containment_weight=0.35
+        )
+        == pytest.approx(global_only)
+    )
+    assert (
+        technique_similarity(
+            query_fp, query_feat, examples, idf_weights={}, containment_weight=0.35
+        )
+        == pytest.approx(global_only)
+    )
+
+
+def test_technique_similarity_blends_global_and_local_with_repertoire_idf():
+    from app.practice import shingles
+
+    # Repertoire pieces determine the IDF weights (technique examples are never pooled into IDF).
+    rep_a = shingles.features(notes([60, 64, 67, 72, 60, 64, 67, 72]))
+    rep_b = shingles.features(notes([48, 52, 55, 60, 48, 52, 55, 60]))
+    idf_weights = shingles.idf({1: rep_a, 2: rep_b})
+
+    scale_full = notes([60, 62, 64, 65, 67, 69, 71, 72, 74, 76])
+    scale_frag = notes([60, 62, 64, 65, 67], spacing_ms=600)
+    unrelated = notes([45, 48, 52, 55, 57, 60, 48, 52])
+
+    query_fp = fingerprint(scale_frag, attack_window_ms=WINDOW)
+    query_feat = shingles.features(scale_frag)
+    tech_examples = [
+        (fingerprint(scale_full, attack_window_ms=WINDOW), shingles.features(scale_full)),
+        (fingerprint(unrelated, attack_window_ms=WINDOW), shingles.features(unrelated)),
+    ]
+
+    expected_global = max(compare(query_fp, fp)[0] for fp, _ in tech_examples)
+    expected_local = max(
+        shingles.containment(query_feat, feat, idf_weights) for _, feat in tech_examples
+    )
+    assert expected_local == pytest.approx(1.0)
+    assert expected_global < expected_local
+
+    w = 0.4
+    blended = technique_similarity(
+        query_fp,
+        query_feat,
+        tech_examples,
+        idf_weights=idf_weights,
+        containment_weight=w,
+    )
+    assert blended == pytest.approx((1.0 - w) * expected_global + w * expected_local)
+
+    # Pure containment at weight 1.0, pure global at weight 0.0.
+    assert (
+        technique_similarity(
+            query_fp,
+            query_feat,
+            tech_examples,
+            idf_weights=idf_weights,
+            containment_weight=1.0,
+        )
+        == pytest.approx(expected_local)
+    )
+    assert (
+        technique_similarity(
+            query_fp,
+            query_feat,
+            tech_examples,
+            idf_weights=idf_weights,
+            containment_weight=0.0,
+        )
+        == pytest.approx(expected_global)
+    )
+

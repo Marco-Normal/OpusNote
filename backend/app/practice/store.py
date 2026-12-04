@@ -55,6 +55,7 @@ from .edits import (
     assign_piece,
     merge_segments,
     resegment_sitting,
+    set_disposition,
     set_practice_kind,
     split_segment,
 )

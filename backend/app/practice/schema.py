@@ -155,7 +155,8 @@ CREATE TABLE IF NOT EXISTS segments (
     -- Where the value came from. 'offered' is a proposal the player has not answered:
     -- it is drawn as a question and excluded from every aggregate. Stored rather than
     -- re-derived, which is the same rule `pedal_basis` and `identified_by` follow.
-    practice_kind_basis TEXT             -- 'offered' | 'manual' | 'accepted' | NULL
+    practice_kind_basis TEXT,            -- 'offered' | 'manual' | 'accepted' | NULL
+    disposition         TEXT CHECK (disposition IS NULL OR disposition IN ('technique', 'ignored'))
 );
 CREATE INDEX IF NOT EXISTS idx_segments_sitting ON segments(sitting_id, start_ms);
 CREATE INDEX IF NOT EXISTS idx_segments_piece ON segments(piece_id);
@@ -232,7 +233,8 @@ DROP TRIGGER IF EXISTS trg_segments_reference_delete;
 
 CREATE TRIGGER trg_segments_reference_insert
 AFTER INSERT ON segments
-WHEN NEW.piece_id IS NOT NULL AND COALESCE(NEW.identified_by, '') <> 'similarity'
+WHEN (NEW.piece_id IS NOT NULL AND COALESCE(NEW.identified_by, '') <> 'similarity')
+  OR NEW.disposition = 'technique'
 BEGIN
     UPDATE reference_state SET version = version + 1 WHERE id = 1;
 END;
@@ -247,16 +249,19 @@ END;
 -- marked `similarity` is deliberately not training data — but a rewrite that leaves a row on
 -- the same side of that line cannot change the derived material.
 CREATE TRIGGER trg_segments_reference_update
-AFTER UPDATE OF piece_id, identified_by, start_ms, end_ms ON segments
+AFTER UPDATE OF piece_id, identified_by, disposition, start_ms, end_ms ON segments
 WHEN (OLD.piece_id IS NOT NULL AND COALESCE(OLD.identified_by, '') <> 'similarity')
+  OR OLD.disposition = 'technique'
   OR (NEW.piece_id IS NOT NULL AND COALESCE(NEW.identified_by, '') <> 'similarity')
+  OR NEW.disposition = 'technique'
 BEGIN
     UPDATE reference_state SET version = version + 1 WHERE id = 1;
 END;
 
 CREATE TRIGGER trg_segments_reference_delete
 AFTER DELETE ON segments
-WHEN OLD.piece_id IS NOT NULL AND COALESCE(OLD.identified_by, '') <> 'similarity'
+WHEN (OLD.piece_id IS NOT NULL AND COALESCE(OLD.identified_by, '') <> 'similarity')
+  OR OLD.disposition = 'technique'
 BEGIN
     UPDATE reference_state SET version = version + 1 WHERE id = 1;
 END;
@@ -292,6 +297,7 @@ ADDED_COLUMNS: tuple[tuple[str, str, str], ...] = (
     # owns *what produced* the segment rather than how it went.
     ("segments", "practice_kind", "TEXT"),
     ("segments", "practice_kind_basis", "TEXT"),
+    ("segments", "disposition", "TEXT"),
 )
 
 

@@ -1242,3 +1242,57 @@ def test_a_genuinely_empty_batch_is_still_refused(client) -> None:
     )
 
     assert response.status_code == 422
+
+
+def test_segment_disposition_endpoint_lifecycle(client) -> None:
+    sitting = recent_sitting(client, phrase_offsets(0, 8) + phrase_offsets(40_000, 8))
+    sitting_id = sitting["sitting_id"]
+    segments = client.get(f"/api/practice/sittings/{sitting_id}").json()["segments"]
+    assert len(segments) == 2
+    assert all(s["disposition"] is None and s["technique_suggested"] is False for s in segments)
+
+    seg_id = segments[0]["id"]
+    piece_id = client.post("/api/repertoire/pieces", json={"title": "Etude"}).json()["id"]
+    client.patch(f"/api/practice/segments/{seg_id}", json={"piece_id": piece_id})
+
+    tech = client.patch(
+        f"/api/practice/segments/{seg_id}/disposition", json={"disposition": "technique"}
+    )
+    assert tech.status_code == 200, tech.text
+    updated = next(s for s in tech.json() if s["id"] == seg_id)
+    assert updated["disposition"] == "technique"
+    assert updated["piece_id"] is None
+    assert updated["identified_by"] == "manual"
+
+    # Resegment without confirm returns 409 when a segment has a disposition.
+    reseg = client.post(f"/api/practice/sittings/{sitting_id}/resegment", json={"confirm": False})
+    assert reseg.status_code == 409
+
+    # Passages exclude segments with disposition.
+    detail = client.get(f"/api/practice/sittings/{sitting_id}").json()
+    passage_ids = [aid for p in detail["passages"] for aid in p["attempt_ids"]]
+    assert seg_id not in passage_ids
+
+    # Clearing disposition restores it to passages and clears identified_by.
+    cleared = client.patch(
+        f"/api/practice/segments/{seg_id}/disposition", json={"disposition": None}
+    )
+    assert cleared.status_code == 200
+    cleared_seg = next(s for s in cleared.json() if s["id"] == seg_id)
+    assert cleared_seg["disposition"] is None
+    assert cleared_seg["identified_by"] is None
+
+    # Invalid disposition or missing segment.
+    assert (
+        client.patch(
+            f"/api/practice/segments/{seg_id}/disposition", json={"disposition": "warmup"}
+        ).status_code
+        == 422
+    )
+    assert (
+        client.patch(
+            "/api/practice/segments/999999/disposition", json={"disposition": "ignored"}
+        ).status_code
+        == 404
+    )
+

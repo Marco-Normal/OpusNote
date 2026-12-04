@@ -181,3 +181,64 @@ def test_a_new_sitting_rebuilds_the_portrait(conn) -> None:
 
     _notes(conn, _sitting(conn), [(0, 60, 90)])
     assert portrait(conn, 90).notes == 1
+
+
+def test_ignored_segments_and_all_ignored_sittings_are_excluded_from_portrait(conn) -> None:
+    """Mixed sittings subtract ignored duration and exclude ignored notes; all-ignored
+    sittings vanish completely; technique segments remain included; toggling ignored
+    immediately invalidates the portrait cache."""
+    # Mixed sitting: 10 minutes total; 4-minute ignored segment [1000..241000] + active [300000..301000].
+    mixed_id = _sitting(conn, minutes=10.0)
+    _notes(
+        conn,
+        mixed_id,
+        [
+            (0, 48, 50),        # onset 1000 -> inside ignored segment
+            (500, 50, 55),      # onset 1500 -> inside ignored segment
+            (300_000, 72, 100), # onset 301000 -> active
+            (300_500, 76, 110), # onset 301500 -> active
+        ],
+    )
+    seg_ig = conn.execute(
+        "INSERT INTO segments (sitting_id, start_ms, end_ms, disposition)"
+        " VALUES (?, 1000, 241000, 'ignored')",
+        (mixed_id,),
+    ).lastrowid
+    conn.execute(
+        "INSERT INTO segments (sitting_id, start_ms, end_ms, disposition)"
+        " VALUES (?, 301000, 302000, 'technique')",
+        (mixed_id,),
+    )
+
+    # All-ignored sitting: 5 minutes, 2 notes, every segment ignored -> completely excluded.
+    all_ig_id = _sitting(conn, minutes=5.0)
+    _notes(conn, all_ig_id, [(0, 36, 40), (500, 38, 42)])
+    conn.execute(
+        "INSERT INTO segments (sitting_id, start_ms, end_ms, disposition)"
+        " VALUES (?, 1000, 2000, 'ignored')",
+        (all_ig_id,),
+    )
+    conn.commit()
+
+    filtered = portrait(conn, 90)
+    assert filtered.minutes == 6.0  # 10.0 - 4.0 (all-ignored 5.0 excluded; technique kept)
+    assert filtered.notes == 2
+    assert (filtered.keyboard.lowest, filtered.keyboard.highest) == (72, 76)
+    assert filtered.touch.mean_velocity == 105.0
+    assert filtered.texture.attacks == 2
+
+    # Clearing ignored immediately invalidates _PORTRAITS via _signature().
+    conn.execute("UPDATE segments SET disposition = NULL WHERE id = ?", (seg_ig,))
+    conn.commit()
+
+    restored = portrait(conn, 90)
+    assert restored.minutes == 10.0
+    assert restored.notes == 4
+    assert (restored.keyboard.lowest, restored.keyboard.highest) == (48, 76)
+
+    # Re-ignoring invalidates the cache again in the opposite direction.
+    conn.execute("UPDATE segments SET disposition = 'ignored' WHERE id = ?", (seg_ig,))
+    conn.commit()
+    reignored = portrait(conn, 90)
+    assert reignored.minutes == 6.0
+    assert reignored.notes == 2

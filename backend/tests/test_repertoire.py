@@ -1702,3 +1702,33 @@ def test_a_loop_passage_must_name_the_loop(client) -> None:
         json={"start_bar": 1, "end_bar": 4, "source": "loop"},
     )
     assert response.status_code == 422, response.text
+
+
+def test_segment_at_excludes_ignored_segments_only(client) -> None:
+    sitting_id = _a_sitting(client)
+    detail = client.get(f"/api/practice/sittings/{sitting_id}").json()
+    segment = detail["segments"][0]
+    started = _sitting_start_ms(sitting_id) + segment["start_ms"]
+
+    # Technique segments are still eligible for segment_at.
+    client.patch(
+        f"/api/practice/segments/{segment['id']}/disposition",
+        json={"disposition": "technique"},
+    )
+    conn = db.connect(settings.db_path)
+    try:
+        assert store.segment_at(conn, sitting_id, started) == (segment["id"], None)
+    finally:
+        conn.close()
+
+    # Ignored segments are excluded from segment_at.
+    client.patch(
+        f"/api/practice/segments/{segment['id']}/disposition",
+        json={"disposition": "ignored"},
+    )
+    conn = db.connect(settings.db_path)
+    try:
+        assert store.segment_at(conn, sitting_id, started) is None
+    finally:
+        conn.close()
+

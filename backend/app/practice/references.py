@@ -114,6 +114,7 @@ def _labelled_rows(
     sql = (
         f"SELECT {_SEGMENT_COLUMNS} FROM segments g"
         " WHERE g.piece_id IS NOT NULL"
+        "   AND g.disposition IS NULL"
         "   AND (g.identified_by IS NULL OR g.identified_by <> 'similarity')"
     )
     params: list = []
@@ -124,12 +125,28 @@ def _labelled_rows(
     return conn.execute(sql, params).fetchall()
 
 
-def _reference_inputs(row: sqlite3.Row) -> tuple[int, int, int, int | None]:
-    """The four facts a labelled segment's derivation is a function of.
+def _technique_rows(conn: sqlite3.Connection) -> list[sqlite3.Row]:
+    """Segments marked as ``'technique'``, oldest first.
+
+    Kept unpooled and separate from repertoire pieces so technique exercises never
+    enter ``pooled`` signatures or ``shingles.idf()``.
+    """
+    return conn.execute(
+        f"SELECT {_SEGMENT_COLUMNS} FROM segments g"
+        " WHERE g.disposition = 'technique' AND g.piece_id IS NULL"
+        " ORDER BY g.sitting_id, g.start_ms"
+    ).fetchall()
+
+
+def _reference_inputs(
+    row: sqlite3.Row,
+) -> tuple[int, int, int, int | None, str | None]:
+    """The five facts a reference segment's derivation is a function of.
 
     A change in any of them changes either which notes are read (`sitting_id`, `start_ms`,
-    `end_ms`) or which piece's signature the features are added to (`piece_id`), so they are
-    what the cache diffs against to decide whether a segment needs re-deriving at all.
+    `end_ms`), which piece's signature the features are added to (`piece_id`), or its
+    disposition (`disposition`), so they are what the cache diffs against to decide whether
+    a segment needs re-deriving at all.
 
     `identified_by` is deliberately absent. It decides *membership*, and `_labelled_rows` has
     already applied that filter by the time the diff runs — but it is not an input to a
@@ -141,6 +158,7 @@ def _reference_inputs(row: sqlite3.Row) -> tuple[int, int, int, int | None]:
         int(row["start_ms"]),
         int(row["end_ms"]),
         None if row["piece_id"] is None else int(row["piece_id"]),
+        row["disposition"],
     )
 
 
@@ -150,6 +168,7 @@ def labelled_count(conn: sqlite3.Connection) -> int:
         conn.execute(
             "SELECT COUNT(*) FROM segments"
             " WHERE piece_id IS NOT NULL"
+            "   AND disposition IS NULL"
             "   AND (identified_by IS NULL OR identified_by <> 'similarity')"
         ).fetchone()[0]
     )
@@ -322,7 +341,7 @@ def _incremental_references(
     conn: sqlite3.Connection,
     cached: tuple[
         int,
-        dict[int, tuple[int, int, int, int | None]],
+        dict[int, tuple[int, int, int, int | None, str | None]],
         list[Example],
         dict[int, collections.Counter],
         dict[int, collections.Counter],
@@ -331,7 +350,7 @@ def _incremental_references(
     list[Example],
     dict[int, collections.Counter],
     dict[int, collections.Counter],
-    dict[int, tuple[int, int, int, int | None]],
+    dict[int, tuple[int, int, int, int | None, str | None]],
 ]:
     """Re-derive only the labelled segments whose inputs moved since `cached` was built.
 
@@ -413,9 +432,21 @@ _REFERENCES: dict[
     str,
     tuple[
         int,
-        dict[int, tuple[int, int, int, int | None]],
+        dict[int, tuple[int, int, int, int | None, str | None]],
         list[Example],
         dict[int, collections.Counter],
+        dict[int, collections.Counter],
+    ],
+] = {}
+
+#: Companion cache for unpooled ``disposition = 'technique'`` segments, validated by the
+#: same ``reference_state.version`` counter and never folded into repertoire ``pooled``.
+_TECHNIQUE_REFERENCES: dict[
+    str,
+    tuple[
+        int,
+        dict[int, tuple[int, int, int, int | None, str | None]],
+        list[tuple[int, Fingerprint]],
         dict[int, collections.Counter],
     ],
 ] = {}
@@ -428,11 +459,12 @@ def forget_references() -> None:
     built from, and a version of zero in a brand-new database must not match an entry left
     over from the one that was there before.
 
-    Both caches go, because both are keyed on facts about a file that no longer exists: the
-    reference set by ``reference_state.version``, and the passages by the sitting's own rows
+    All caches go, because all are keyed on facts about a file that no longer exists: the
+    reference sets by ``reference_state.version``, and the passages by the sitting's own rows
     and note count, which a rebuilt file can reproduce exactly while meaning something else.
     """
     _REFERENCES.clear()
+    _TECHNIQUE_REFERENCES.clear()
     _PASSAGES.clear()
     # Imported here rather than at module scope: the portrait imports this module for the
     # calendar and the rounding, so a module-level dependency would be a cycle.
@@ -498,4 +530,81 @@ def cached_references(
     if version >= 0:
         _REFERENCES[name] = (version, inputs, examples, local, pooled)
     return examples, local, pooled
+
+
+def _incremental_technique_references(
+    conn: sqlite3.Connection,
+    cached: tuple[
+        int,
+        dict[int, tuple[int, int, int, int | None, str | None]],
+        list[tuple[int, Fingerprint]],
+        dict[int, collections.Counter],
+    ],
+) -> tuple[
+    list[tuple[int, Fingerprint]],
+    dict[int, collections.Counter],
+    dict[int, tuple[int, int, int, int | None, str | None]],
+]:
+    """Re-derive only the technique segments whose inputs moved since `cached` was built."""
+    _version, cached_inputs, cached_prints, cached_features = cached
+    by_id = dict(cached_prints)
+    rows = _technique_rows(conn)
+    current = {int(row["id"]): _reference_inputs(row) for row in rows}
+
+    removed = cached_inputs.keys() - current.keys()
+    moved = [
+        segment_id
+        for segment_id, inputs in current.items()
+        if cached_inputs.get(segment_id) != inputs
+    ]
+    moved_set = set(moved)
+
+    derived: dict[int, collections.Counter] = {}
+    for row in rows:
+        segment_id = int(row["id"])
+        if segment_id not in moved_set:
+            continue
+        notes = _store._notes_in_range(
+            conn, int(row["sitting_id"]), int(row["start_ms"]), int(row["end_ms"])
+        )
+        by_id[segment_id] = fingerprint(notes, attack_window_ms=_store.settings.attack_window_ms)
+        derived[segment_id] = shingles.features(notes)
+
+    prints = [(int(row["id"]), by_id[int(row["id"])]) for row in rows]
+    features = {
+        segment_id: feat
+        for segment_id, feat in cached_features.items()
+        if segment_id not in (moved_set | removed)
+    }
+    features.update(derived)
+    return prints, features, current
+
+
+def cached_technique_references(
+    conn: sqlite3.Connection,
+) -> tuple[list[tuple[int, Fingerprint]], dict[int, collections.Counter]]:
+    """Unpooled fingerprints and local features for ``disposition = 'technique'`` segments.
+
+    Keyed by the same ``reference_state.version`` counter as ``cached_references`` and updated
+    incrementally via ``_reference_inputs``. Technique segments stay out of repertoire
+    ``pooled`` signatures and ``shingles.idf()``.
+    """
+    name = _database_name(conn)
+    version = _reference_version(conn)
+    cached = _TECHNIQUE_REFERENCES.get(name) if version >= 0 else None
+    if cached is not None and cached[0] == version:
+        return cached[2], cached[3]
+    if cached is not None:
+        prints, features, inputs = _incremental_technique_references(conn, cached)
+    else:
+        rows = _technique_rows(conn)
+        notes = _store._notes_for_segments(conn, rows) if rows else {}
+        prints_map = _fingerprints_from(rows, notes)
+        prints = [(int(row["id"]), prints_map[int(row["id"])]) for row in rows]
+        features = _features_from(rows, notes)
+        inputs = {int(row["id"]): _reference_inputs(row) for row in rows}
+    if version >= 0:
+        _TECHNIQUE_REFERENCES[name] = (version, inputs, prints, features)
+    return prints, features
+
 

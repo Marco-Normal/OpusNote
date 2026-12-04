@@ -59,6 +59,7 @@ def _segment_rows(conn: sqlite3.Connection, sitting_id: int) -> list[SegmentSumm
                g.identified_by,
                g.practice_kind,
                g.practice_kind_basis,
+               g.disposition,
                (SELECT COUNT(*) FROM note_events e
                  WHERE e.sitting_id = g.sitting_id
                    AND e.onset_ms >= g.start_ms
@@ -118,6 +119,7 @@ def _segment_rows(conn: sqlite3.Connection, sitting_id: int) -> list[SegmentSumm
                 identified_by=data["identified_by"],
                 practice_kind=data["practice_kind"],
                 practice_kind_basis=data["practice_kind_basis"],
+                disposition=data["disposition"],
                 note_count=data["note_count"],
                 metrics=metrics,
             )
@@ -309,7 +311,7 @@ def offer_practice_kinds(conn: sqlite3.Connection, sitting_id: int) -> int:
     rows = conn.execute(
         """
         SELECT g.id, g.piece_id, g.source, g.practice_kind, g.practice_kind_basis,
-               m.note_count, m.median_tempo, m.restarts
+               g.disposition, m.note_count, m.median_tempo, m.restarts
         FROM segments g
         LEFT JOIN segment_metrics m ON m.segment_id = g.id
         WHERE g.sitting_id = ?
@@ -318,6 +320,8 @@ def offer_practice_kinds(conn: sqlite3.Connection, sitting_id: int) -> int:
     ).fetchall()
     written = 0
     for row in rows:
+        if row["disposition"] in ("ignored", "technique"):
+            continue
         if row["practice_kind"] is not None or row["practice_kind_basis"] is not None:
             continue
         typical, baseline = _piece_tempo_baseline(conn, row["piece_id"], int(row["id"]))
@@ -572,7 +576,13 @@ def _passages_derived(
     key = (
         int(note_count),
         tuple(
-            (int(row["id"]), int(row["start_ms"]), int(row["end_ms"]), row["piece_id"])
+            (
+                int(row["id"]),
+                int(row["start_ms"]),
+                int(row["end_ms"]),
+                row["piece_id"],
+                row["disposition"],
+            )
             for row in rows
         ),
     )
@@ -582,7 +592,10 @@ def _passages_derived(
     if cached is not None and cached[0] == key:
         return cached[1], cached[2]
 
-    features = _store._segment_features(conn, rows)
+    included = [
+        row for row in rows if row["disposition"] not in ("ignored", "technique")
+    ]
+    features = _store._segment_features(conn, included)
     weights = shingles.idf(features)
     derived = passages.derive(
         [
@@ -592,7 +605,7 @@ def _passages_derived(
                 end_ms=int(row["end_ms"]),
                 piece_id=row["piece_id"],
             )
-            for row in rows
+            for row in included
         ],
         features,
         weights,
@@ -658,9 +671,14 @@ def sitting_detail(
         # `_segment_rows`, which every edit path calls: a suggestion is a read-time
         # question, and re-running the matcher after every split would put it in the
         # way of the editing it exists to help with.
-        candidates = _store.candidates_for_sitting(conn, sitting_id)
+        from . import autotag as _autotag
+
+        candidates, technique_suggested = _autotag.suggestions_for_sitting(
+            conn, sitting_id
+        )
         for segment in segments:
             segment.candidates = candidates.get(segment.id, [])
+            segment.technique_suggested = segment.id in technique_suggested
         # The same question `ensure_segments` asks, answered the same way: a
         # sitting is finished when it was explicitly closed (the piano went
         # away) *or* when the silence gap has run out. Deriving it from the

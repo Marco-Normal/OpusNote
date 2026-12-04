@@ -36,6 +36,7 @@ import random
 import statistics
 import sys
 from dataclasses import dataclass, field
+from fractions import Fraction
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -43,7 +44,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from app.config import settings  # noqa: E402
 from app.music import generator  # noqa: E402
 from app.music.expected import extract_expected  # noqa: E402
-from app.practice import sequence, shingles  # noqa: E402
+from app.practice import calibration, sequence, shingles  # noqa: E402
 from app.practice.sessionize import Note  # noqa: E402
 from app.practice.similarity import (  # noqa: E402
     DEFAULT_WEIGHTS,
@@ -100,6 +101,9 @@ PRE_22E_WEIGHTS = Weights(pitch_class=0.75, tempo=0.10, register=0.15)
 #: One drill in three repeats an earlier passage slower, which is what repeated
 #: section practice looks like and what the matcher most needs to get right.
 REPEAT_SHARE = 0.34
+
+#: Open-set UNKNOWN floor values swept to calibrate `autotag_unknown_score`.
+UNKNOWN_SCORE_SWEEP: tuple[float, ...] = (0.35, 0.40, 0.45, 0.50, 0.55, 0.60, 0.65)
 
 
 @dataclass(frozen=True)
@@ -227,6 +231,112 @@ def build_corpus(seed: int = 20260913, pieces=None) -> list[Drill]:
             if len(notes) >= 4:
                 drills.append(Drill(piece_id, label, notes, transform))
     return drills
+
+
+def _events_to_notes(
+    events: list[generator.Event],
+    *,
+    tempo_bpm: float,
+    base_ms: int = 1_700_011_800_000,
+) -> list[Note]:
+    """Render generator events through ``extract_expected`` into played MIDI notes."""
+    tonality = generator.Tonality("C")
+    part = generator._make_part(
+        "P1", "I1", "Right Hand", generator.clef.TrebleClef(), tonality.key
+    )
+    measure = generator.stream.Measure(number=1)
+    measure.insert(0, generator.m21tempo.MetronomeMark(number=tempo_bpm))
+    # ``tonality=None`` preserves explicit chromatic accidentals without MusicXML re-parsing.
+    generator._add_events(measure, events, tonality=None)
+    part.append(measure)
+    score = generator.stream.Score()
+    score.insert(0, part)
+    expected = extract_expected(score, tempo_bpm)
+    return _to_notes(
+        expected, tempo_bpm=tempo_bpm, tempo_scale=1.0, base_ms=base_ms, hands=None
+    )
+
+
+def build_negative_controls(seed: int = 20260913) -> list[Drill]:
+    """Synthesize non-repertoire negative controls via ``app.music.generator``.
+
+    Covers three realistic non-repertoire streams across octaves and tempos:
+    random playing (generator rhythm cells with random keyboard pitches),
+    chromatic thirds (major and minor), and two-octave major/minor scales.
+    """
+    rng = random.Random(seed)
+    controls: list[Drill] = []
+
+    # 1. Random playing across octaves, rhythm levels, and tempos.
+    for octave in (2, 3, 4, 5):
+        for tempo_level in (2, 5, 8, 10):
+            low_bpm, high_bpm = generator.TEMPO_LEVELS[tempo_level]
+            tempo_bpm = (low_bpm + high_bpm) / 2.0
+            for rhythm_level in (2, 5, 8):
+                cells = generator.RHYTHM_CELLS[rhythm_level]
+                raw_events: list[generator.Event] = []
+                for _ in range(3):
+                    raw_events.extend(
+                        generator.events_from_cells(
+                            generator.fill_bar(Fraction(4), cells, rng), Fraction(1)
+                        )
+                    )
+                base_midi = 12 * (octave + 1)
+                events = [
+                    event
+                    if event.is_rest
+                    else generator.Event(
+                        duration=event.duration,
+                        pitches=(max(21, min(108, rng.randint(base_midi, base_midi + 24))),),
+                    )
+                    for event in raw_events
+                ]
+                notes = _events_to_notes(events, tempo_bpm=tempo_bpm)
+                if len(notes) >= 8:
+                    controls.append(Drill(-1, "random", notes, "random playing"))
+
+    # 2. Chromatic major and minor thirds across octaves and tempos.
+    for octave in (2, 3, 4, 5):
+        for interval in (3, 4):
+            for tempo_level in (2, 5, 8, 10):
+                low_bpm, high_bpm = generator.TEMPO_LEVELS[tempo_level]
+                tempo_bpm = (low_bpm + high_bpm) / 2.0
+                base_midi = 12 * (octave + 1)
+                pitches = list(range(base_midi, base_midi + 13)) + list(
+                    range(base_midi + 11, base_midi - 1, -1)
+                )
+                events = [
+                    generator.Event(
+                        duration=Fraction(1, 2),
+                        pitches=(pitch, min(108, pitch + interval)),
+                    )
+                    for pitch in pitches
+                ]
+                notes = _events_to_notes(events, tempo_bpm=tempo_bpm)
+                controls.append(Drill(-1, "chromatic_thirds", notes, "chromatic thirds"))
+
+    # 3. Two-octave major and minor scales across keys, octaves, and tempos.
+    for key in KEYS:
+        tonality = generator.Tonality(key)
+        for octave in (3, 4, 5):
+            for tempo_level in (2, 5, 8):
+                low_bpm, high_bpm = generator.TEMPO_LEVELS[tempo_level]
+                tempo_bpm = (low_bpm + high_bpm) / 2.0
+                base_midi = 12 * (octave + 1) + tonality.tonic_pc
+                degrees = list(range(0, 15)) + list(range(13, -1, -1))
+                events = [
+                    generator.Event(
+                        duration=Fraction(1, 2),
+                        pitches=(
+                            max(21, min(108, tonality.midi_for_degree(base_midi, degree))),
+                        ),
+                    )
+                    for degree in degrees
+                ]
+                notes = _events_to_notes(events, tempo_bpm=tempo_bpm)
+                controls.append(Drill(-1, "scale", notes, "scale"))
+
+    return controls
 
 
 # --------------------------------------------------------------------------
@@ -496,6 +606,7 @@ def evaluate_sequence(
     min_notes: int = 8,
     weights: Weights = DEFAULT_WEIGHTS,
     containment_weight: float = 0.0,
+    unknown_score: float | None = None,
     seed: int = 7,
 ) -> Outcome:
     """Leave-one-out accuracy when each sitting is decoded as a sequence.
@@ -550,7 +661,12 @@ def evaluate_sequence(
                     notes=prints[index].note_count,
                 )
             )
-        beliefs = sequence.decode(fragments, switch=switch, temperature=temperature)
+        beliefs = sequence.decode(
+            fragments,
+            switch=switch,
+            temperature=temperature,
+            unknown_score=unknown_score,
+        )
         for belief in beliefs:
             truth = drills[belief.key].piece_id
             outcome.total += 1
@@ -574,6 +690,276 @@ def evaluate_sequence(
             else:
                 outcome.unidentified += 1
     return outcome
+
+
+@dataclass(frozen=True, slots=True)
+class _ScoredDrill:
+    """One drill or negative control pre-ranked against a reference corpus."""
+
+    key: int
+    truth: int
+    kind: str
+    fragment: sequence.Fragment
+
+
+@dataclass(frozen=True, slots=True)
+class UnknownSweepRow:
+    """Positive and negative-control outcomes at one ``unknown_score`` threshold."""
+
+    unknown_score: float
+    pos_whole_1p_auto: float
+    pos_whole_1p_unk: int
+    pos_whole_mp_auto: float
+    pos_whole_mp_unk: int
+    pos_quarter_1p_unk: int
+    pos_quarter_mp_unk: int
+    neg_solo_unk: float
+    neg_solo_auto: float
+    neg_1p_unk: float
+    neg_1p_auto: float
+    neg_mp_unk: float
+    neg_mp_auto: float
+
+
+def _calibrated_band(belief: sequence.Belief) -> str:
+    """Mirror ``autotag._sequence_verdict`` band gating using shipped calibration."""
+    required = calibration.auto_probability(
+        notes=belief.notes,
+        pieces=len(belief.probabilities),
+        base=settings.autotag_auto_probability,
+    )
+    verdict = sequence.band(
+        belief,
+        auto_probability=(
+            settings.autotag_auto_probability if required is None else required
+        ),
+        prompt_probability=settings.autotag_prompt_probability,
+        min_notes=settings.autotag_min_notes,
+    )
+    if required is None and verdict == "auto":
+        return "suggest"
+    return verdict
+
+
+def _score_corpus_and_negatives(
+    drills: list[Drill],
+    negatives: list[Drill],
+    *,
+    seed: int = 7,
+) -> tuple[list[_ScoredDrill], list[_ScoredDrill], list[_ScoredDrill]]:
+    """Pre-rank whole drills, quarter fragments, and negative controls against ``drills``."""
+    examples = _examples(drills, list(range(len(drills))))
+    whole_features = [shingles.features(drill.notes) for drill in drills]
+    pooled: dict[int, collections.Counter] = {}
+    for index, drill in enumerate(drills):
+        pooled.setdefault(drill.piece_id, collections.Counter()).update(whole_features[index])
+    all_weights = shingles.idf(pooled)
+
+    def rank_query(
+        index: int, query: Drill, signatures: dict[int, collections.Counter],
+        idf_weights: dict, others: list[Example],
+    ) -> _ScoredDrill:
+        fp = fingerprint(query.notes, attack_window_ms=ATTACK_WINDOW_MS)
+        query_features = shingles.features(query.notes)
+        shares = {
+            piece_id: shingles.containment(query_features, sig, idf_weights)
+            for piece_id, sig in signatures.items()
+        }
+        ranked = rank(
+            fp,
+            others,
+            weights=DEFAULT_WEIGHTS,
+            shares=shares,
+            containment_weight=settings.autotag_containment_weight,
+        )
+        return _ScoredDrill(
+            key=index,
+            truth=query.piece_id,
+            kind=query.transform,
+            fragment=sequence.Fragment(
+                key=index,
+                options=tuple(sequence.Option(c.piece_id, c.score) for c in ranked),
+                notes=fp.note_count,
+            ),
+        )
+
+    rng = random.Random(seed)
+    quarter_queries = [middle_notes(drill, 0.25, rng) for drill in drills]
+    scored_whole: list[_ScoredDrill] = []
+    scored_quarter: list[_ScoredDrill] = []
+    for index, drill in enumerate(drills):
+        truth = drill.piece_id
+        signatures = {piece: sig for piece, sig in pooled.items() if piece != truth}
+        remainder = pooled[truth] - whole_features[index]
+        if remainder:
+            signatures[truth] = remainder
+        idf_weights = shingles.idf(signatures)
+        others = [example for example in examples if example.segment_id != index]
+        scored_whole.append(rank_query(index, drill, signatures, idf_weights, others))
+        scored_quarter.append(
+            rank_query(index, quarter_queries[index], signatures, idf_weights, others)
+        )
+
+    base_key = len(drills) + 1000
+    scored_negatives = [
+        rank_query(base_key + idx, control, pooled, all_weights, examples)
+        for idx, control in enumerate(negatives)
+    ]
+    return scored_whole, scored_quarter, scored_negatives
+
+
+def _decode_positive(
+    scored: list[_ScoredDrill],
+    sitting_groups: list[list[int]],
+    unknown_score: float,
+) -> tuple[float, int]:
+    auto = 0
+    unknown = 0
+    total = 0
+    for keys in sitting_groups:
+        beliefs = sequence.decode(
+            [scored[index].fragment for index in keys],
+            switch=settings.autotag_sequence_switch,
+            temperature=settings.autotag_sequence_temperature,
+            unknown_score=unknown_score,
+        )
+        for belief in beliefs:
+            total += 1
+            unknown += int(belief.winner_kind == "unknown")
+            auto += int(_calibrated_band(belief) == "auto")
+    return (auto / total if total else 0.0), unknown
+
+
+def _decode_embedded_negatives(
+    scored_pos: list[_ScoredDrill],
+    sitting_groups: list[list[int]],
+    scored_neg: list[_ScoredDrill],
+    unknown_score: float,
+) -> tuple[float, float]:
+    unknown = 0
+    auto = 0
+    for idx, neg in enumerate(scored_neg):
+        keys = sitting_groups[idx % len(sitting_groups)]
+        mid = len(keys) // 2
+        fragments = (
+            [scored_pos[k].fragment for k in keys[:mid]]
+            + [neg.fragment]
+            + [scored_pos[k].fragment for k in keys[mid:]]
+        )
+        belief = sequence.decode(
+            fragments,
+            switch=settings.autotag_sequence_switch,
+            temperature=settings.autotag_sequence_temperature,
+            unknown_score=unknown_score,
+        )[mid]
+        unknown += int(belief.winner_kind == "unknown")
+        auto += int(_calibrated_band(belief) == "auto")
+    total = len(scored_neg)
+    return unknown / total, auto / total
+
+
+def evaluate_unknown_sweep(
+    drills: list[Drill],
+    negatives: list[Drill],
+    *,
+    thresholds: tuple[float, ...] = UNKNOWN_SCORE_SWEEP,
+) -> tuple[list[UnknownSweepRow], list[_ScoredDrill]]:
+    """Sweep ``autotag_unknown_score`` on 1-piece and multi-piece sittings."""
+    scored_whole, scored_quarter, scored_neg = _score_corpus_and_negatives(drills, negatives)
+    grouped = sittings(drills, order="grouped")
+    interleaved = sittings(drills, order="interleaved")
+    rows: list[UnknownSweepRow] = []
+
+    for threshold in thresholds:
+        pw1_auto, pw1_unk = _decode_positive(scored_whole, grouped, threshold)
+        pwm_auto, pwm_unk = _decode_positive(scored_whole, interleaved, threshold)
+        _, pq1_unk = _decode_positive(scored_quarter, grouped, threshold)
+        _, pqm_unk = _decode_positive(scored_quarter, interleaved, threshold)
+
+        solo_unk = 0
+        solo_auto = 0
+        for neg in scored_neg:
+            belief = sequence.decode(
+                [neg.fragment],
+                switch=settings.autotag_sequence_switch,
+                temperature=settings.autotag_sequence_temperature,
+                unknown_score=threshold,
+            )[0]
+            solo_unk += int(belief.winner_kind == "unknown")
+            solo_auto += int(_calibrated_band(belief) == "auto")
+        neg_total = len(scored_neg)
+        neg1_unk, neg1_auto = _decode_embedded_negatives(
+            scored_whole, grouped, scored_neg, threshold
+        )
+        negm_unk, negm_auto = _decode_embedded_negatives(
+            scored_whole, interleaved, scored_neg, threshold
+        )
+        rows.append(
+            UnknownSweepRow(
+                unknown_score=threshold,
+                pos_whole_1p_auto=pw1_auto,
+                pos_whole_1p_unk=pw1_unk,
+                pos_whole_mp_auto=pwm_auto,
+                pos_whole_mp_unk=pwm_unk,
+                pos_quarter_1p_unk=pq1_unk,
+                pos_quarter_mp_unk=pqm_unk,
+                neg_solo_unk=solo_unk / neg_total,
+                neg_solo_auto=solo_auto / neg_total,
+                neg_1p_unk=neg1_unk,
+                neg_1p_auto=neg1_auto,
+                neg_mp_unk=negm_unk,
+                neg_mp_auto=negm_auto,
+            )
+        )
+    return rows, scored_neg
+
+
+def report_unknown_sweep(
+    drills: list[Drill], large: list[Drill], negatives: list[Drill]
+) -> None:
+    """Print the ``autotag_unknown_score`` calibration tables over negative controls."""
+    counts = collections.Counter(control.transform for control in negatives)
+    summary = ", ".join(f"{kind}: {count}" for kind, count in sorted(counts.items()))
+    print(
+        f"\nOpen-set UNKNOWN floor sweep (shipped autotag_unknown_score="
+        f"{settings.autotag_unknown_score:.2f}; {len(negatives)} negative controls — {summary}):"
+    )
+    for label, corpus in (("8 pieces", drills), ("32 pieces", large)):
+        rows, scored_neg = evaluate_unknown_sweep(corpus, negatives)
+        print(f"  {label} ({len(corpus)} drills):")
+        print(
+            "    floor | pos_w 1p/mp unk | pos_q 1p/mp unk | neg_solo unk/auto | "
+            "neg_1p unk/auto | neg_mp unk/auto"
+        )
+        for row in rows:
+            print(
+                f"    {row.unknown_score:5.2f} | "
+                f"{row.pos_whole_1p_unk:>6d}/{row.pos_whole_mp_unk:<8d} | "
+                f"{row.pos_quarter_1p_unk:>6d}/{row.pos_quarter_mp_unk:<8d} | "
+                f"{row.neg_solo_unk:>7.1%}/{row.neg_solo_auto:<9.1%} | "
+                f"{row.neg_1p_unk:>6.1%}/{row.neg_1p_auto:<8.1%} | "
+                f"{row.neg_mp_unk:>6.1%}/{row.neg_mp_auto:<8.1%}"
+            )
+        if label == "8 pieces":
+            print("  8 pieces standalone negative controls by kind (solo unknown / false auto):")
+            for kind in ("random playing", "chromatic thirds", "scale"):
+                subset = [item for item in scored_neg if item.kind == kind]
+                cells: list[str] = []
+                for threshold in UNKNOWN_SCORE_SWEEP:
+                    unk = 0
+                    auto = 0
+                    for item in subset:
+                        belief = sequence.decode(
+                            [item.fragment],
+                            switch=settings.autotag_sequence_switch,
+                            temperature=settings.autotag_sequence_temperature,
+                            unknown_score=threshold,
+                        )[0]
+                        unk += int(belief.winner_kind == "unknown")
+                        auto += int(_calibrated_band(belief) == "auto")
+                    n = len(subset)
+                    cells.append(f"{threshold:.2f}:{unk / n:.0%}/{auto / n:.0%}")
+                print(f"    {kind:<18} (n={len(subset):>3}) " + "  ".join(cells))
 
 
 def report(label: str, outcome: Outcome) -> None:
@@ -827,6 +1213,8 @@ def main() -> int:
                 f"{outcome.auto_precision:>10.1%} {outcome.accuracy:>7.1%} "
                 f"{outcome.auto_attempted:>4}"
             )
+    negatives = build_negative_controls(args.seed)
+    report_unknown_sweep(drills, large, negatives)
     return 0
 
 

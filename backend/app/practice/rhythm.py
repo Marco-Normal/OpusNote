@@ -19,6 +19,7 @@ from .models import (
     TechniqueSummary,
     WeekdayMinutes,
 )
+from .store_core import active_sitting_sql, effective_sitting_duration_ms_sql
 
 def _round(value, digits: int = 1):
     return None if value is None else round(float(value), digits)
@@ -102,17 +103,19 @@ def rhythm(
     )
     today = _today()
     since = (today - timedelta(days=days - 1)).isoformat()
+    active_s = active_sitting_sql("s")
+    dur_ms = effective_sitting_duration_ms_sql("s")
     # A per-day rank, so "was this the day's first sitting" is a property of the row rather than
     # a second query the caller has to join back. `started_ms` then `id` is the order the player
     # experienced, and it stays deterministic when an imported sitting shares a millisecond.
     week_rows = conn.execute(
-        """
+        f"""
         WITH sitting AS (
-            SELECT local_date,
-                   (ended_ms - started_ms) / 60000.0 AS minutes,
-                   ROW_NUMBER() OVER (PARTITION BY local_date ORDER BY started_ms, id) AS position
-            FROM sittings
-            WHERE local_date >= ?
+            SELECT s.local_date,
+                   ({dur_ms}) / 60000.0 AS minutes,
+                   ROW_NUMBER() OVER (PARTITION BY s.local_date ORDER BY s.started_ms, s.id) AS position
+            FROM sittings s
+            WHERE s.local_date >= ? AND {active_s}
         )
         SELECT date(local_date, 'weekday 0', '-6 days') AS week_start,
                SUM(minutes) AS minutes,
@@ -150,8 +153,8 @@ def rhythm(
             cursor += timedelta(days=7)
 
     sittings = conn.execute(
-        "SELECT local_date, (ended_ms - started_ms) / 60000.0 AS minutes"
-        " FROM sittings WHERE local_date >= ?",
+        f"SELECT s.local_date, ({dur_ms}) / 60000.0 AS minutes"
+        f" FROM sittings s WHERE s.local_date >= ? AND {active_s}",
         (since,),
     ).fetchall()
     durations = [float(row["minutes"]) for row in sittings]
@@ -169,12 +172,12 @@ def rhythm(
 
     # strftime('%w') is Sunday = 0; the rest of this module counts from Monday.
     weekday_rows = conn.execute(
-        """
-        SELECT CAST(strftime('%w', local_date) AS INTEGER) AS sunday_first,
-               SUM(ended_ms - started_ms) / 60000.0 AS minutes,
-               COUNT(DISTINCT local_date) AS practised_days
-        FROM sittings
-        WHERE local_date >= ?
+        f"""
+        SELECT CAST(strftime('%w', s.local_date) AS INTEGER) AS sunday_first,
+               SUM({dur_ms}) / 60000.0 AS minutes,
+               COUNT(DISTINCT s.local_date) AS practised_days
+        FROM sittings s
+        WHERE s.local_date >= ? AND {active_s}
         GROUP BY sunday_first
         """,
         (since,),
@@ -213,6 +216,7 @@ def rhythm(
         JOIN segments g ON g.id = m.segment_id
         JOIN sittings s ON s.id = g.sitting_id
         WHERE s.local_date >= ?
+          AND (g.disposition IS NULL OR g.disposition <> 'ignored')
         """,
         (since,),
     ).fetchone()
@@ -238,9 +242,21 @@ def rhythm(
     )
 
     hour_rows = conn.execute(
-        "SELECT started_ms, ended_ms, tz_offset_minutes FROM sittings WHERE local_date >= ?",
+        f"SELECT s.id, s.started_ms, s.ended_ms, s.tz_offset_minutes"
+        f" FROM sittings s WHERE s.local_date >= ? AND {active_s}",
         (since,),
     ).fetchall()
+    ignored_rows = conn.execute(
+        f"SELECT g.sitting_id, g.start_ms, g.end_ms"
+        f" FROM segments g JOIN sittings s ON s.id = g.sitting_id"
+        f" WHERE s.local_date >= ? AND g.disposition = 'ignored' AND {active_s}",
+        (since,),
+    ).fetchall()
+    ignored_by_sitting: dict[int, list[tuple[int, int]]] = collections.defaultdict(list)
+    for seg in ignored_rows:
+        ignored_by_sitting[int(seg["sitting_id"])].append(
+            (int(seg["start_ms"]), int(seg["end_ms"]))
+        )
     hour_minutes = [0.0] * 24
     hour_sittings = [0] * 24
     for row in hour_rows:
@@ -249,11 +265,20 @@ def rhythm(
             if row["tz_offset_minutes"] is not None
             else assumed_offset
         )
-        start_hour = (int(row["started_ms"]) + offset * 60_000) // 3_600_000 % 24
+        s_start = int(row["started_ms"])
+        s_end = int(row["ended_ms"])
+        start_hour = (s_start + offset * 60_000) // 3_600_000 % 24
         hour_sittings[start_hour] += 1
-        for hour, minutes in _hour_chunks(
-            int(row["started_ms"]), int(row["ended_ms"]), offset
-        ):
+        per_hour: dict[int, float] = collections.defaultdict(float)
+        for hour, minutes in _hour_chunks(s_start, s_end, offset):
+            per_hour[hour] += minutes
+        for seg_start, seg_end in ignored_by_sitting.get(int(row["id"]), ()):
+            ig_start = max(s_start, s_start + seg_start)
+            ig_end = min(s_end, s_start + seg_end)
+            if ig_end > ig_start:
+                for hour, minutes in _hour_chunks(ig_start, ig_end, offset):
+                    per_hour[hour] = max(0.0, per_hour[hour] - minutes)
+        for hour, minutes in per_hour.items():
             hour_minutes[hour] += minutes
     hours = [
         HourMinutes(

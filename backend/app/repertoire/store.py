@@ -604,6 +604,7 @@ def segment_at(
         WHERE g.sitting_id = ?1
           AND ?2 >= s.started_ms + g.start_ms
           AND ?2 <= s.started_ms + g.end_ms
+          AND (g.disposition IS NULL OR g.disposition <> 'ignored')
         ORDER BY g.start_ms
         LIMIT 1
         """,

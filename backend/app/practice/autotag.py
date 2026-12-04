@@ -13,11 +13,39 @@ from . import sequence as sitting_sequence
 from . import shingles
 from . import store as _store
 from .models import AutotagReport, IdentificationQuality, SegmentCandidate, SegmentSummary
-from .references import _labelled_rows, _pooled_signatures, cached_references, examples_from, labelled_count
+from .references import (
+    _labelled_rows,
+    _pooled_signatures,
+    cached_references,
+    cached_technique_references,
+    examples_from,
+    labelled_count,
+)
 from .sequence import Belief
 from .sessionize import Note
-from .similarity import DEFAULT_WEIGHTS, Candidate, Example, Identification, Weights, fingerprint, identify
-from .store_core import _SEGMENT_COLUMNS, _SETTLED, InvalidRequest, NotFound
+from .similarity import (
+    DEFAULT_WEIGHTS,
+    Candidate,
+    Example,
+    Fingerprint,
+    Identification,
+    Weights,
+    fingerprint,
+    identify,
+    technique_similarity,
+)
+from .store_core import _SEGMENT_COLUMNS, InvalidRequest, NotFound
+
+#: Unified segment eligibility for autotagging and timeline suggestions.
+#: Settled segments (labelled, disposed, manual/workout/similarity, overlapping a workout,
+#: or already carrying a recorded identification outcome) are never re-asked or overwritten.
+_ELIGIBLE_SEGMENT_SQL = (
+    "g.piece_id IS NULL"
+    " AND g.disposition IS NULL"
+    " AND (g.identified_by IS NULL OR g.identified_by NOT IN ('manual', 'workout', 'similarity'))"
+    " AND COALESCE(g.workout_id, 0) = 0"
+    " AND NOT EXISTS (SELECT 1 FROM identification_outcomes o WHERE o.segment_id = g.id)"
+)
 
 def _shares(
     query: collections.Counter,
@@ -161,6 +189,9 @@ def _decode_sitting(
     ranked: dict[int, Sequence[Candidate]],
     note_counts: dict[int, int],
     pinned: dict[int, int] | None = None,
+    technique_scores: dict[int, float] | None = None,
+    pinned_non_repertoire: dict[int, Literal["technique"]] | None = None,
+    unknown_score: float | None = None,
 ) -> dict[int, sitting_sequence.Belief]:
     """Read one sitting's segments as a sequence: each one borrows from its neighbours.
 
@@ -175,20 +206,35 @@ def _decode_sitting(
     back in and let one confident mistake become the next segment's context.
     """
     settled = dict(pinned or {})
+    tech_scores = technique_scores or {}
+    tech_pinned = pinned_non_repertoire or {}
     fragments: list[sitting_sequence.Fragment] = []
     for segment_id in order:
+        if segment_id in tech_pinned:
+            fragments.append(
+                sitting_sequence.Fragment(
+                    key=segment_id,
+                    options=(),
+                    notes=note_counts.get(segment_id, 0),
+                    pinned_non_repertoire=tech_pinned[segment_id],
+                )
+            )
+            continue
         if segment_id in settled:
             options = (sitting_sequence.Option(settled[segment_id], 1.0),)
+            tech_score = None
         else:
             options = tuple(
                 sitting_sequence.Option(candidate.piece_id, candidate.score)
                 for candidate in ranked.get(segment_id, ())
             )
+            tech_score = tech_scores.get(segment_id)
         fragments.append(
             sitting_sequence.Fragment(
                 key=segment_id,
                 options=options,
                 notes=note_counts.get(segment_id, 0),
+                technique_score=tech_score,
             )
         )
     return {
@@ -197,6 +243,7 @@ def _decode_sitting(
             fragments,
             switch=_store.settings.autotag_sequence_switch,
             temperature=_store.settings.autotag_sequence_temperature,
+            unknown_score=unknown_score,
         )
     }
 
@@ -233,15 +280,24 @@ def _sequence_verdict(
         # fragment in a crowded library is explained nearly as well by several pieces,
         # so the label is offered instead of written.
         band = "suggest"
+    if belief.winner_kind in ("unknown", "technique"):
+        reason = (
+            "no close match" if identification.band == "suggest" else identification.reason
+        )
+        return "none", reason
     if belief.chosen is None:
         return "none", identification.reason
     raw = identification.best.piece_id if identification.best else None
     if band == "none":
         # A decode may lower a write to an offer, but it may not turn an offer into
-        # silence. Two pieces the material explains equally well land either side of
-        # the prompt probability by a hair (0.4999 rather than 0.5), and hiding both
-        # answers is worse than showing two: nothing is written either way, and the
-        # player is the one who can tell them apart.
+        # silence — unless the open-set model chose UNKNOWN/TECHNIQUE or the best score
+        # itself sits below the prompt threshold.
+        if (
+            belief.winner_kind in ("unknown", "technique")
+            or identification.best is None
+            or identification.best.score < _store.settings.autotag_score_prompt
+        ):
+            return "none", identification.reason
         if identification.band == "suggest":
             return "suggest", identification.reason
         return band, identification.reason
@@ -277,12 +333,33 @@ def _score_and_decode_sitting(
     examples: list[Example],
     signatures: dict[int, collections.Counter],
     share_weights: dict[object, float],
+    technique_references: tuple[
+        list[tuple[int, Fingerprint]], dict[int, collections.Counter]
+    ]
+    | None = None,
 ) -> tuple[dict[int, Identification], dict[int, Belief]]:
+    if technique_references is None:
+        technique_references = cached_technique_references(conn)
+    tech_prints, tech_features = technique_references
+    empty_features: collections.Counter = collections.Counter()
+    tech_examples = [
+        (fp, tech_features.get(seg_id, empty_features)) for seg_id, fp in tech_prints
+    ]
+
+    # Ignored segments are excluded from the HMM chain so noodling/testing neither
+    # receives context nor pulls neighbouring segments.
+    chain_rows = [row for row in rows if row["disposition"] != "ignored"]
+
     identifications: dict[int, Identification] = {}
     note_counts: dict[int, int] = {}
     pinned: dict[int, int] = {}
-    for row in rows:
+    pinned_non_repertoire: dict[int, Literal["technique"]] = {}
+    technique_scores: dict[int, float] = {}
+    for row in chain_rows:
         segment_id = int(row["id"])
+        if row["disposition"] == "technique":
+            pinned_non_repertoire[segment_id] = "technique"
+            continue
         if row["piece_id"] is not None:
             # A segment you have already labelled is not a question — it is the
             # anchor the rest of the sitting is read against.
@@ -303,21 +380,40 @@ def _score_and_decode_sitting(
             share_weights=share_weights,
         )
         note_counts[segment_id] = len(seg_notes)
+        if tech_examples:
+            seg_fp = fingerprint(
+                seg_notes, attack_window_ms=_store.settings.attack_window_ms
+            )
+            seg_feat = shingles.features(seg_notes)
+            tech_score = technique_similarity(
+                seg_fp,
+                seg_feat,
+                tech_examples,
+                idf_weights=share_weights,
+                containment_weight=_store.settings.autotag_containment_weight,
+            )
+            if tech_score is not None:
+                technique_scores[segment_id] = tech_score
 
     beliefs = _decode_sitting(
-        [int(row["id"]) for row in rows],
+        [int(row["id"]) for row in chain_rows],
         ranked={
             segment_id: identification.candidates
             for segment_id, identification in identifications.items()
         },
         note_counts=note_counts,
         pinned=pinned,
+        technique_scores=technique_scores,
+        pinned_non_repertoire=pinned_non_repertoire,
+        unknown_score=_store.settings.autotag_unknown_score,
     )
     return identifications, beliefs
 
 
-def candidates_for_sitting(conn: sqlite3.Connection, sitting_id: int) -> dict[int, list[SegmentCandidate]]:
-    """What each unlabelled segment of a sitting might be.
+def suggestions_for_sitting(
+    conn: sqlite3.Connection, sitting_id: int
+) -> tuple[dict[int, list[SegmentCandidate]], set[int]]:
+    """Repertoire candidates and technique suggestions for undecided segments of a sitting.
 
     Computed on read rather than stored, because a suggestion is a statement about
     the labels you have *now*: tagging today's segment can change what yesterday's
@@ -327,32 +423,21 @@ def candidates_for_sitting(conn: sqlite3.Connection, sitting_id: int) -> dict[in
     are skipped, so a declined suggestion does not come back on every reload.
     """
     rows = conn.execute(
-        f"SELECT {_SEGMENT_COLUMNS}, g.workout_id FROM segments g"
-        " WHERE g.sitting_id = ? ORDER BY g.start_ms",
+        f"SELECT {_SEGMENT_COLUMNS}, g.workout_id, ({_ELIGIBLE_SEGMENT_SQL}) AS eligible"
+        " FROM segments g WHERE g.sitting_id = ? ORDER BY g.start_ms",
         (sitting_id,),
     ).fetchall()
 
-    undecided = [
-        int(row["id"])
-        for row in rows
-        if row["piece_id"] is None
-        # A workout segment is sight-reading by declaration, and an inferred label
-        # is a question already answered; only a blank, unquestioned segment is
-        # worth offering a piece for.
-        and row["identified_by"] not in _SETTLED
-        and row["identified_by"] != "similarity"
-        and int(row["workout_id"] or 0) == 0
-        and not _has_outcome(conn, int(row["id"]))
-    ]
+    undecided = [int(row["id"]) for row in rows if row["eligible"]]
     if not undecided:
-        return {}
-    labelled = _labelled_rows(conn)
-    if not labelled:
-        return {}
+        return {}, set()
     # The same reference material for every sitting, kept until a label or a boundary
     # changes it: signatures are pooled per piece, so it is one answer for the whole library
     # rather than one per sitting, and rebuilding it here was the page's second-long stall.
     examples, _local, signatures = cached_references(conn)
+    tech_prints, tech_features = cached_technique_references(conn)
+    if not examples and not tech_prints:
+        return {}, set()
     # Derived once for the whole sitting: it depends only on which pieces have labelled
     # segments, not on the segment being asked about.
     share_weights = shingles.idf(signatures)
@@ -366,6 +451,7 @@ def candidates_for_sitting(conn: sqlite3.Connection, sitting_id: int) -> dict[in
     )
 
     out: dict[int, list[SegmentCandidate]] = {}
+    technique_suggested: set[int] = set()
     identifications, beliefs = _score_and_decode_sitting(
         conn,
         rows,
@@ -374,6 +460,7 @@ def candidates_for_sitting(conn: sqlite3.Connection, sitting_id: int) -> dict[in
         examples=examples,
         signatures=signatures,
         share_weights=share_weights,
+        technique_references=(tech_prints, tech_features),
     )
     context: int | None = None
     for row in rows:
@@ -381,9 +468,17 @@ def candidates_for_sitting(conn: sqlite3.Connection, sitting_id: int) -> dict[in
         if row["piece_id"] is not None:
             context = int(row["piece_id"])
         identification = identifications.get(segment_id)
-        if identification is None or not identification.candidates:
+        if identification is None:
             continue
         belief = beliefs[segment_id]
+        if (
+            belief.winner_kind == "technique"
+            and belief.notes >= _store.settings.autotag_min_notes
+        ):
+            technique_suggested.add(segment_id)
+            continue
+        if not identification.candidates:
+            continue
         band, reason = _sequence_verdict(belief, identification)
         out[segment_id] = _candidate_out(
             conn,
@@ -392,7 +487,15 @@ def candidates_for_sitting(conn: sqlite3.Connection, sitting_id: int) -> dict[in
             band=band,
             context_piece_id=context,
         )
-    return out
+    return out, technique_suggested
+
+
+def candidates_for_sitting(
+    conn: sqlite3.Connection, sitting_id: int
+) -> dict[int, list[SegmentCandidate]]:
+    """What each unlabelled segment of a sitting might be."""
+    candidates, _technique = suggestions_for_sitting(conn, sitting_id)
+    return candidates
 
 
 def _has_outcome(conn: sqlite3.Connection, segment_id: int) -> bool:
@@ -436,6 +539,7 @@ def _autotag_rows(conn: sqlite3.Connection, rows: list[sqlite3.Row]) -> AutotagR
     # runs when a sitting is first segmented, which made it the other place a freshly finished
     # sitting rebuilt the whole training set before showing anything.
     examples, _local, signatures = cached_references(conn)
+    technique_references = cached_technique_references(conn)
     # Once for the whole pass, for the same reason as the timeline's suggestions.
     share_weights = shingles.idf(signatures)
     if not examples:
@@ -473,6 +577,7 @@ def _autotag_rows(conn: sqlite3.Connection, rows: list[sqlite3.Row]) -> AutotagR
             examples=examples,
             signatures=signatures,
             share_weights=share_weights,
+            technique_references=technique_references,
         )
         for row in asked:
             segment_id = int(row["id"])
@@ -514,8 +619,7 @@ def autotag_sitting(conn: sqlite3.Connection, sitting_id: int) -> AutotagReport:
     """
     rows = conn.execute(
         f"SELECT {_SEGMENT_COLUMNS} FROM segments g"
-        " WHERE g.sitting_id = ? AND g.piece_id IS NULL"
-        "   AND (g.identified_by IS NULL OR g.identified_by <> 'similarity')"
+        f" WHERE g.sitting_id = ? AND {_ELIGIBLE_SEGMENT_SQL}"
         " ORDER BY g.start_ms",
         (sitting_id,),
     ).fetchall()
@@ -538,8 +642,7 @@ def autotag_unlabelled(db_path: Path | None = None) -> AutotagReport:
     with db.transaction(db_path, immediate=True) as conn:
         rows = conn.execute(
             f"SELECT {_SEGMENT_COLUMNS} FROM segments g"
-            " WHERE g.piece_id IS NULL"
-            "   AND (g.identified_by IS NULL OR g.identified_by <> 'similarity')"
+            f" WHERE {_ELIGIBLE_SEGMENT_SQL}"
             " ORDER BY g.sitting_id, g.start_ms"
         ).fetchall()
         if not rows:
@@ -643,6 +746,7 @@ def identification_quality(db_path: Path | None = None) -> IdentificationQuality
                 note_counts={
                     int(row["id"]): prints[int(row["id"])].note_count for row in chain
                 },
+                unknown_score=_store.settings.autotag_unknown_score,
             )
             for row in chain:
                 segment_id = int(row["id"])
@@ -654,12 +758,7 @@ def identification_quality(db_path: Path | None = None) -> IdentificationQuality
                 quality.correct_top3 += int(
                     truth in [candidate.piece_id for candidate in ordered[:3]]
                 )
-                band = sitting_sequence.band(
-                    belief,
-                    auto_probability=_store.settings.autotag_auto_probability,
-                    prompt_probability=_store.settings.autotag_prompt_probability,
-                    min_notes=_store.settings.autotag_min_notes,
-                )
+                band, _reason = _sequence_verdict(belief, ranked[segment_id])
                 if band == "auto":
                     quality.auto_attempted += 1
                     quality.auto_correct += int(top == truth)
