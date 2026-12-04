@@ -128,8 +128,8 @@ One database, three domains:
 
 ```
 repertoire     composers, pieces, piece_journal, piece_passages, media
-practice       sittings, note_events, pedal_stream, identification_outcomes, segments,
-               segment_metrics, reference_state
+practice       sittings, note_events, pedal_stream, sitting_marks, identification_outcomes,
+               segments, segment_metrics, reference_state
 workout        workouts
 sight-reading  users, skills, user_skills, exercises, exercise_skills, performances,
                rating_events
@@ -155,11 +155,20 @@ and one of them is already in the Rust schema:
 `piano-progress.notes` is the odd one out and renaming it at import time is free.
 Leaving it would guarantee confusion in a database that also stores MIDI notes.
 
-**`pieces.opus` has one canonical form** (`Op. 27 No. 2`), applied on write and to the rows already
+`pieces.opus` has one canonical form (`Op. 27 No. 2`), applied on write and to the rows already
 stored — the real library held the same catalogue number four ways, and one of them twice in two
-cases (`w264` beside `W264`). That is a *data* migration and **`SCHEMA_VERSION` stays 5**: no table
-and no column changes, so an older build reads these rows exactly as it did. The rule, its guardrail
-and where it is applied are in `docs/ENGINEERING.md` § 2.
+cases (`w264` beside `W264`). That is a *data* migration and `SCHEMA_VERSION` stayed 5 at that
+change: no table and no column changed, so an older build read these rows exactly as it did. The
+rule, its guardrail and where it is applied are in `docs/ENGINEERING.md` § 2.
+
+**`segments.disposition` (`SCHEMA_VERSION = 9`).** `segments` carries a nullable `disposition`
+column (`'technique' | 'ignored' | NULL`, enforced by a `CHECK` constraint on fresh tables and
+added via `ADDED_COLUMNS` on upgrades from v8). `disposition` is mutually exclusive with
+`piece_id`: `'technique'` marks scales, arpeggios, and technical drills apart from repertoire pieces
+(and apart from `PracticeKind`'s `warm_up`, which is labelled `Warm-up` for repertoire warm-ups),
+while `'ignored'` excludes noodling or testing from active sitting counts, duration
+(`max(0, (ended_ms - started_ms) - sum(ignored segment durations))`), note counts, passages, and
+HMM context. See § *Segment dispositions, open-set HMM, and unpooled `technique`* below.
 
 ---
 
@@ -2241,6 +2250,58 @@ trip got a test of its own and the falsification became two breaks rather than o
 oracle for it), no per-note velocity reshaping for the browser instruments, and no change to what
 `pedal_blur` means — a blur is still a full-down stretch, because a part-depressed pedal does not hold
 harmony long enough to make the report honest at that threshold.
+
+### Segment dispositions, open-set HMM, and unpooled `technique`
+
+Real sittings contain non-repertoire playing — scales, arpeggios, finger exercises (`technique`),
+and noodling or testing (`ignored`) — beside repertoire pieces. Without a representation for those
+segments, a closed-set matcher forced non-repertoire segments onto the closest known piece, while
+all-ignored sittings and test noodling polluted sitting lists and practice-time totals.
+
+- **Data model and `SCHEMA_VERSION = 9`.** `segments.disposition` (`'technique' | 'ignored' | NULL`,
+  `CHECK (disposition IS NULL OR disposition IN ('technique', 'ignored'))`) is declared in
+  `PRACTICE_SCHEMA` and `ADDED_COLUMNS`, bumping `SCHEMA_VERSION` to **9** (`backend/app/db.py`).
+  `disposition` and `piece_id` are mutually exclusive: `assign_piece` clears `disposition` when a
+  piece is assigned, and `set_disposition` clears `piece_id` (recording a `rejected` outcome if
+  `identified_by == 'similarity'`). Clearing `disposition` restores `identified_by` to `'workout'`
+  when `workout_id` is present or `NULL` otherwise. `split_segment` copies `disposition` to the
+  right half, `merge_segments` gives `piece_id` precedence over `disposition`, and
+  `resegment_sitting` (`409 ConfirmationRequired`) guards both `piece_id IS NOT NULL` and
+  `disposition IS NOT NULL`. `reference_state` triggers (`trg_segments_reference_insert/update/delete`)
+  also advance when rows enter, leave, or change boundaries while `disposition = 'technique'`.
+- **Separate from `PracticeKind` (`warm_up` = `'Warm-up'`).** `PracticeKind`'s `warm_up` label is
+  `'Warm-up'` (scoped to repertoire warm-ups); `disposition = 'technique'` owns non-piece technical
+  work. `offer_practice_kinds` skips segments with a non-null `disposition`, and setting
+  `disposition = 'ignored'` clears any unanswered `offered` practice kind. Both `'technique'` and
+  `'ignored'` segments are excluded from derived passages (`_passages_derived`).
+- **Ignored filtering and active sitting duration.** `GET /api/practice/sittings` omits all-ignored
+  sittings by default (`include_ignored=false`) while keeping 0-segment sittings visible. Mixed
+  sittings report active duration `max(0, (ended_ms - started_ms) - sum(ignored segment durations))`
+  and exclude notes whose onsets fall inside an `ignored` segment. Analytics (`calendar`, `sources`,
+  `streak`, `kinds_breakdown`, `summary`, `by_piece`, `neglected`, `tempo_series`) exclude
+  `ignored` segments and all-ignored sittings while keeping `technique` practice in sitting/daily
+  totals; `GET /api/practice/status` remains raw.
+- **Open-set HMM (`backend/app/practice/sequence.py`).** `sequence.decode` extends the piece-only
+  HMM with optional synthetic `UNKNOWN` (constant emission `SRT_AUTOTAG_UNKNOWN_SCORE`, default
+  `0.65`) and `TECHNIQUE` states (per-segment `technique_score`, or hard-pinned when
+  `pinned_non_repertoire == 'technique'`). `Belief.probabilities` stays strictly keyed by real
+  numeric repertoire `piece_id`s, while non-repertoire mass lives on `unknown_probability`,
+  `technique_probability`, and `winner_kind` (`'repertoire' | 'unknown' | 'technique'`). `ignored`
+  segments are excluded from the HMM chain so noodling neither receives context nor pulls adjacent
+  segments. When `UNKNOWN` or `TECHNIQUE` wins, `sequence.band` returns `'none'`, suppressing false
+  repertoire auto-tags and candidates. When `TECHNIQUE` wins at or above `autotag_min_notes`,
+  `SegmentSummary.technique_suggested` is `True` while `segments.disposition` stays `NULL` until
+  the player accepts `'technique'` (`PATCH /api/practice/segments/{id}/disposition`) or dismisses
+  (`POST /api/practice/segments/{id}/identification` with `action='dismiss'`). Non-numeric fake
+  IDs are never placed in `SegmentCandidate.piece_id`.
+- **Unpooled `technique` references (`backend/app/practice/references.py`, `similarity.py`).**
+  Segments with `disposition = 'technique'` and `piece_id IS NULL` are cached separately by
+  `cached_technique_references` as unpooled `(segment_id, Fingerprint)` pairs and per-segment
+  shingle feature `Counter`s (incrementally updated via `_notes_in_range` on `reference_state.version`
+  moves), never entering repertoire `pooled` signatures or `shingles.idf()`.
+  `similarity.technique_similarity` scores an undecided segment against the unpooled `technique`
+  examples using the maximum global `compare` similarity, blended with maximum local shingle
+  `containment` when `autotag_containment_weight > 0`.
 
 ### Still open, from the earlier brainstorm
 
