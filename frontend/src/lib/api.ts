@@ -43,6 +43,7 @@ import type {
   PracticePortrait,
   RhythmSummary,
   ScoreResult,
+  SegmentDisposition,
   SegmentSummary,
   SittingDetail,
   SittingNotes,
@@ -428,7 +429,11 @@ export const api = {
       return navigator.sendBeacon(`${BASE}/practice/events`, blob);
     },
 
-    sittings: (limit = 20) => request<SittingSummary[]>(`/practice/sittings?limit=${limit}`),
+    sittings: (limit = 20, includeIgnored?: boolean) => {
+      const params = new URLSearchParams({ limit: String(limit) });
+      if (includeIgnored !== undefined) params.set('include_ignored', String(includeIgnored));
+      return request<SittingSummary[]>(`/practice/sittings?${params}`);
+    },
 
     /**
      * Finish the open sitting now, because the piano went away.
@@ -473,6 +478,13 @@ export const api = {
       request<SegmentSummary[]>(`/practice/segments/${segmentId}/kind`, {
         method: 'PATCH',
         body: JSON.stringify(body),
+      }),
+
+    /** Mark a segment as technique or ignored, or pass null to clear its disposition. */
+    setSegmentDisposition: (segmentId: number, disposition: SegmentDisposition | null) =>
+      request<SegmentSummary[]>(`/practice/segments/${segmentId}/disposition`, {
+        method: 'PATCH',
+        body: JSON.stringify({ disposition }),
       }),
 
     splitSegment: (segmentId: number, atMs: number) =>

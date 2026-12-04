@@ -125,7 +125,10 @@
       class="block"
       class:labelled={segment.piece_id !== null}
       class:sight={segment.source === 'sight_reading'}
+      class:technique={segment.disposition === 'technique'}
+      class:ignored={segment.disposition === 'ignored'}
       data-segment-block={segment.id}
+      data-disposition={segment.disposition ?? undefined}
       style="left: {(segment.start_ms / total) * 100}%; width: {Math.max(
         0.6,
         ((segment.end_ms - segment.start_ms) / total) * 100,
@@ -310,5 +313,21 @@
   .block.sight {
     background: var(--accent);
     opacity: 0.85;
+  }
+
+  .block.technique {
+    background: repeating-linear-gradient(
+      -45deg,
+      color-mix(in srgb, var(--accent) 55%, transparent),
+      color-mix(in srgb, var(--accent) 55%, transparent) 3px,
+      color-mix(in srgb, var(--accent) 18%, var(--surface)) 3px,
+      color-mix(in srgb, var(--accent) 18%, var(--surface)) 6px
+    );
+    opacity: 0.9;
+  }
+
+  .block.ignored {
+    background: var(--muted);
+    opacity: 0.2;
   }
 </style>

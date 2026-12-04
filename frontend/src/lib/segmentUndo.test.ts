@@ -2,10 +2,16 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
 import { inverseOf } from './segmentUndo.ts';
-import type { SegmentSummary } from './types';
+import type { SegmentDisposition, SegmentSummary } from './types';
 
 /** A segment with only the fields the inverse reads; the rest are noise for these tests. */
-function seg(id: number, startMs: number, endMs: number, pieceId: number | null = null): SegmentSummary {
+function seg(
+  id: number,
+  startMs: number,
+  endMs: number,
+  pieceId: number | null = null,
+  disposition: SegmentDisposition | null = null,
+): SegmentSummary {
   return {
     id,
     sitting_id: 1,
@@ -21,6 +27,7 @@ function seg(id: number, startMs: number, endMs: number, pieceId: number | null 
     identified_by: null,
     practice_kind: null,
     practice_kind_basis: null,
+    disposition,
     note_count: 1,
     metrics: null,
     candidates: [],
@@ -111,4 +118,58 @@ test('nothing changed means nothing to undo', () => {
 
 test('an empty before has no inverse, so the first load cannot offer one', () => {
   assert.equal(inverseOf([], [seg(1, 0, 8_000)]), null);
+});
+
+test('a disposition edit is undone by restoring the previous disposition or clearing it', () => {
+  assert.deepEqual(
+    inverseOf([seg(1, 0, 8_000, null, null)], [seg(1, 0, 8_000, null, 'technique')]),
+    {
+      kind: 'disposition',
+      segmentId: 1,
+      disposition: null,
+      label: 'Undo disposition',
+    },
+  );
+
+  assert.deepEqual(
+    inverseOf([seg(1, 0, 8_000, null, 'ignored')], [seg(1, 0, 8_000, null, null)]),
+    {
+      kind: 'disposition',
+      segmentId: 1,
+      disposition: 'ignored',
+      label: 'Undo disposition',
+    },
+  );
+
+  assert.deepEqual(
+    inverseOf([seg(1, 0, 8_000, null, 'technique')], [seg(1, 0, 8_000, null, 'ignored')]),
+    {
+      kind: 'disposition',
+      segmentId: 1,
+      disposition: 'technique',
+      label: 'Undo disposition',
+    },
+  );
+});
+
+test('piece_id <-> disposition transitions undo back to the prior state', () => {
+  assert.deepEqual(
+    inverseOf([seg(1, 0, 8_000, 7, null)], [seg(1, 0, 8_000, null, 'technique')]),
+    {
+      kind: 'assign',
+      segmentId: 1,
+      pieceId: 7,
+      label: 'Undo label',
+    },
+  );
+
+  assert.deepEqual(
+    inverseOf([seg(1, 0, 8_000, null, 'technique')], [seg(1, 0, 8_000, 7, null)]),
+    {
+      kind: 'disposition',
+      segmentId: 1,
+      disposition: 'technique',
+      label: 'Undo disposition',
+    },
+  );
 });

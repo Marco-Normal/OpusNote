@@ -1,22 +1,38 @@
 <script lang="ts">
   import { formatClock } from '../lib/clock';
   import { pieceLabel } from '../lib/pieceLabel';
-  import type { PieceSummary, PracticePassage } from '../lib/types';
+  import type { PieceSummary, PracticePassage, SegmentDisposition } from '../lib/types';
 
   interface Props {
     passage: PracticePassage;
     tint: string | null;
     displayName: string | null;
+    disposition?: SegmentDisposition | null;
     pieces: PieceSummary[];
     pieceNames: Map<number, string>;
     busy: boolean;
     onLabelPassage: (attemptIds: number[], pieceId: number | null) => void;
   }
 
-  let { passage, tint, displayName, pieces, pieceNames, busy, onLabelPassage }: Props = $props();
+  let {
+    passage,
+    tint,
+    displayName,
+    disposition = null,
+    pieces,
+    pieceNames,
+    busy,
+    onLabelPassage,
+  }: Props = $props();
 </script>
 
-<li class="passage" data-passage={passage.attempt_ids[0] ?? passage.start_ms}>
+<li
+  class="passage"
+  class:technique={disposition === 'technique'}
+  class:ignored={disposition === 'ignored'}
+  data-passage={passage.attempt_ids[0] ?? passage.start_ms}
+  data-disposition={disposition ?? undefined}
+>
   <div class="head row wrap">
     <span class="pill mono">
       {passage.attempts}
@@ -28,7 +44,20 @@
     {#if tint}
       <span class="swatch" style="background: {tint}" aria-hidden="true"></span>
     {/if}
-    <strong>{passage.piece_id === null ? 'unidentified' : displayName}</strong>
+    {#if disposition === 'technique'}
+      <span class="pill accent" data-disposition-badge="technique">Technique</span>
+    {:else if disposition === 'ignored'}
+      <span class="pill" data-disposition-badge="ignored">Ignored</span>
+    {/if}
+    <strong>
+      {disposition === 'technique'
+        ? 'technique'
+        : disposition === 'ignored'
+          ? 'ignored'
+          : passage.piece_id === null
+            ? 'unidentified'
+            : (displayName ?? 'unidentified')}
+    </strong>
   </div>
   <!-- Labelling the passage labels every member attempt: the label lives on the
        segments, so this is the route that already exists sent once per member, and
@@ -67,6 +96,18 @@
     border: 1px solid var(--accent);
     border-radius: 8px;
     background: var(--surface);
+  }
+
+  .passage.technique {
+    border-color: var(--accent-line);
+    border-left: 3px solid var(--accent);
+  }
+
+  .passage.ignored {
+    opacity: 0.65;
+    border-style: dashed;
+    border-color: var(--line);
+    background: var(--surface-2);
   }
 
   .swatch {

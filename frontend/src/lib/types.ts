@@ -452,6 +452,9 @@ export type PracticeKind =
 /** 'offered' is the app's question; 'manual' and 'accepted' are answers. */
 export type PracticeKindBasis = 'offered' | 'manual' | 'accepted';
 
+/** Non-piece classification for a segment, mutually exclusive with `piece_id`. */
+export type SegmentDisposition = 'technique' | 'ignored';
+
 export interface PracticeStatus {
   sittings: number;
   notes: number;
@@ -573,6 +576,8 @@ export interface SegmentSummary {
   practice_kind: PracticeKind | null;
   /** 'offered' means the kind above is a question, not a label. */
   practice_kind_basis: PracticeKindBasis | null;
+  disposition: SegmentDisposition | null;
+  technique_suggested?: boolean;
   note_count: number;
   metrics: SegmentMetrics | null;
   /** Empty once the segment is decided, or once you have declined a suggestion. */

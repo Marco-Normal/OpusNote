@@ -12,7 +12,14 @@
     practiceKindLabel,
     kindCounts,
   } from '../lib/kinds';
-  import type { PieceSummary, PracticeKind, SegmentCandidate, SegmentMetrics, SegmentSummary } from '../lib/types';
+  import type {
+    PieceSummary,
+    PracticeKind,
+    SegmentCandidate,
+    SegmentDisposition,
+    SegmentMetrics,
+    SegmentSummary,
+  } from '../lib/types';
 
   interface Props {
     segment: SegmentSummary;
@@ -30,6 +37,7 @@
       segmentId: number,
       body: { action: 'set' | 'accept' | 'decline'; kind?: PracticeKind | null },
     ) => void;
+    ondisposition: (segmentId: number, disposition: SegmentDisposition | null) => void;
     onidentify: (segmentId: number, action: 'accept' | 'reject' | 'dismiss') => void;
     onSplitInput: (value: string) => void;
     onSubmitSplit: () => void;
@@ -50,6 +58,7 @@
     detailId,
     onassign,
     onkinds,
+    ondisposition,
     onidentify,
     onSplitInput,
     onSubmitSplit,
@@ -86,7 +95,10 @@
 <li
   class="segment"
   class:selected={chosenSegment === segment.id}
+  class:technique={segment.disposition === 'technique'}
+  class:ignored={segment.disposition === 'ignored'}
   data-segment={segment.id}
+  data-disposition={segment.disposition ?? undefined}
 >
   <div class="head row wrap">
     <span class="mono range">{formatClock(segment.start_ms / 1000)}–{formatClock(segment.end_ms / 1000)}</span>
@@ -161,6 +173,23 @@
     {#if segment.source === 'sight_reading'}
       <span class="pill accent">
         {segment.workout_id ? `workout ${segment.workout_id}` : 'sight-reading'}
+      </span>
+    {/if}
+    {#if segment.disposition === 'technique'}
+      <span
+        class="pill accent"
+        data-disposition-badge="technique"
+        title="Technical work (scales, arpeggios, exercises) — excluded from repertoire"
+      >
+        Technique
+      </span>
+    {:else if segment.disposition === 'ignored'}
+      <span
+        class="pill ignored-pill"
+        data-disposition-badge="ignored"
+        title="Ignored (noodling or testing) — excluded from active practice totals"
+      >
+        Ignored
       </span>
     {/if}
     {#if segment.practice_kind && kindCounts(segment.practice_kind_basis)}
@@ -240,7 +269,32 @@
     </div>
   {/if}
 
-  {#if segment.practice_kind_basis === 'offered' && segment.practice_kind}
+  {#if segment.technique_suggested && segment.disposition === null && segment.piece_id === null}
+    <div class="row wrap suggest" data-technique-offer={segment.id}>
+      <span class="muted small">Technique?</span>
+      <button
+        class="ghost tiny"
+        disabled={busy}
+        data-technique-accept={segment.id}
+        onclick={() => ondisposition(segment.id, 'technique')}
+      >
+        Accept
+      </button>
+      <button
+        class="ghost tiny"
+        disabled={busy}
+        data-technique-dismiss={segment.id}
+        onclick={() => onidentify(segment.id, 'dismiss')}
+      >
+        Dismiss
+      </button>
+      <span class="muted small">
+        looks like your technical work — not counted as technique or a piece until you say so
+      </span>
+    </div>
+  {/if}
+
+  {#if segment.practice_kind_basis === 'offered' && segment.practice_kind && segment.disposition === null}
     <div class="row wrap suggest" data-kind-offer={segment.id}>
       <span class="muted small">{practiceKindLabel(segment.practice_kind)} practice?</span>
       <button
@@ -277,7 +331,13 @@
         onassign(segment.id, value === '' ? null : Number(value));
       }}
     >
-      <option value="">— unidentified —</option>
+      <option value="">
+        {segment.disposition === 'technique'
+          ? '— technique —'
+          : segment.disposition === 'ignored'
+            ? '— ignored —'
+            : '— unidentified —'}
+      </option>
       {#each pieces as piece (piece.id)}
         <option value={piece.id}>{pieceNames.get(piece.id) ?? pieceLabel(piece)}</option>
       {/each}
@@ -302,6 +362,35 @@
         <option value={entry.id}>{entry.label}</option>
       {/each}
     </select>
+
+    <button
+      class="ghost tiny disp-btn"
+      class:active={segment.disposition === 'technique'}
+      aria-pressed={segment.disposition === 'technique'}
+      data-disposition-action="technique"
+      disabled={busy}
+      title={segment.disposition === 'technique'
+        ? 'Unmark technique'
+        : 'Mark as scales, arpeggios or technical work'}
+      onclick={() =>
+        ondisposition(segment.id, segment.disposition === 'technique' ? null : 'technique')}
+    >
+      {segment.disposition === 'technique' ? 'Technique ✓' : 'Technique'}
+    </button>
+    <button
+      class="ghost tiny disp-btn"
+      class:active={segment.disposition === 'ignored'}
+      aria-pressed={segment.disposition === 'ignored'}
+      data-disposition-action="ignored"
+      disabled={busy}
+      title={segment.disposition === 'ignored'
+        ? 'Unmark ignored (restore to totals)'
+        : 'Ignore noodling or testing (exclude from active totals)'}
+      onclick={() =>
+        ondisposition(segment.id, segment.disposition === 'ignored' ? null : 'ignored')}
+    >
+      {segment.disposition === 'ignored' ? 'Ignored ✓' : 'Ignore'}
+    </button>
 
     <span class="row split">
       <label class="muted small" for="split-{segment.id}">Split at</label>
@@ -359,6 +448,26 @@
   .segment.selected {
     border-color: var(--accent);
     box-shadow: 0 0 0 1px var(--accent);
+  }
+
+  .segment.technique {
+    border-left: 3px solid var(--accent);
+  }
+
+  .segment.ignored {
+    opacity: 0.65;
+    background: var(--surface-2);
+    border-style: dashed;
+  }
+
+  .ignored-pill {
+    border-style: dashed;
+  }
+
+  .disp-btn.active {
+    background: var(--accent-soft);
+    border-color: var(--accent-line);
+    color: var(--accent);
   }
 
   .head {

@@ -7,7 +7,7 @@
    * the intention, and that is what a workout supplies.
    */
   import { untrack } from 'svelte';
-  import { api } from '../lib/api';
+  import { ApiError, api } from '../lib/api';
   import { app } from '../lib/state.svelte';
   import {
     type AnalyticsSummary,
@@ -49,6 +49,7 @@
   let pieces = $state<PieceSummary[]>([]);
   let days = $state(30);
   let selectedId = $state<number | null>(null);
+  let includeIgnored = $state(false);
   let busy = $state(false);
   /**
    * What the last edit could be taken back with.
@@ -58,6 +59,7 @@
    * (20-D3). Reloading the page is how you lose the offer, and the card says so.
    */
   let undo = $state<{ action: UndoAction } | null>(null);
+  let resegmentConfirm = $state<{ sittingId: number; message: string } | null>(null);
   let error = $state<string | null>(null);
   let importing = $state(false);
   let importNote = $state<string | null>(null);
@@ -90,10 +92,22 @@
   async function refreshTotals(): Promise<void> {
     const [nextSummary, nextSittings] = await Promise.all([
       api.practice.summary(days),
-      api.practice.sittings(50),
+      api.practice.sittings(50, includeIgnored || undefined),
     ]);
     summary = nextSummary;
     sittings = nextSittings;
+  }
+
+  async function toggleIncludeIgnored(): Promise<void> {
+    error = null;
+    try {
+      sittings = await api.practice.sittings(50, includeIgnored || undefined);
+      if (selectedId === null || !sittings.some((row) => row.id === selectedId)) {
+        await openSelectedSitting();
+      }
+    } catch (cause) {
+      error = cause instanceof Error ? cause.message : String(cause);
+    }
   }
 
   /**
@@ -145,6 +159,7 @@
 
   async function select(id: number): Promise<void> {
     selectedId = id;
+    resegmentConfirm = null;
     app.reflect({ name: 'log', entity: { kind: 'sitting', id } });
     try {
       detail = await api.practice.sitting(id);
@@ -203,6 +218,7 @@
   ): Promise<void> {
     busy = true;
     error = null;
+    resegmentConfirm = null;
     const before = detail?.segments ?? [];
     try {
       const result = await action();
@@ -233,6 +249,9 @@
     if (action.kind === 'assign') {
       return api.practice.assignSegment(action.segmentId, action.pieceId);
     }
+    if (action.kind === 'disposition') {
+      return api.practice.setSegmentDisposition(action.segmentId, action.disposition);
+    }
     if (action.kind === 'merge') {
       return api.practice.mergeSegments(action.segmentId, action.otherId);
     }
@@ -243,6 +262,40 @@
     if (undo === null) return;
     const action = undo.action;
     await edit(() => applyUndo(action), { undoable: false });
+  }
+
+  async function resegmentSitting(confirm: boolean): Promise<void> {
+    if (detail === null) return;
+    const sittingId = detail.id;
+    busy = true;
+    error = null;
+    resegmentConfirm = null;
+    try {
+      await api.practice.resegment(sittingId, confirm);
+      if (detail !== null && detail.id === sittingId) {
+        detail = await api.practice.sitting(sittingId);
+      }
+      await refreshTotals();
+      undo = null;
+      // Re-segmenting rebuilds the rows the matcher was measured against, so its panel is
+      // the one thing here that a refresh can legitimately move.
+      quality = await api.practice.identificationQuality().catch(() => quality);
+    } catch (cause) {
+      if (cause instanceof ApiError && cause.status === 409 && !confirm) {
+        const serverDetail =
+          typeof cause.detail === 'object' &&
+          cause.detail !== null &&
+          'detail' in cause.detail
+            ? String((cause.detail as { detail: unknown }).detail)
+            : cause.message;
+        resegmentConfirm = { sittingId, message: serverDetail };
+      } else {
+        error = cause instanceof Error ? cause.message : String(cause);
+      }
+      undo = null;
+    } finally {
+      busy = false;
+    }
   }
 
   /**
@@ -349,7 +402,7 @@
     try {
       const [nextSummary, nextSittings] = await Promise.all([
         api.practice.summary(days),
-        api.practice.sittings(50),
+        api.practice.sittings(50, includeIgnored || undefined),
       ]);
       summary = nextSummary;
       sittings = nextSittings;
@@ -431,7 +484,18 @@
 
 <div class="columns wide-left">
   <section class="card">
-    <h3>Recent sittings</h3>
+    <div class="spread wrap">
+      <h3>Recent sittings</h3>
+      <label class="row muted small include-ignored">
+        <input
+          type="checkbox"
+          bind:checked={includeIgnored}
+          disabled={busy}
+          onchange={() => void toggleIncludeIgnored()}
+        />
+        <span>Include ignored</span>
+      </label>
+    </div>
     <SittingList {sittings} {selectedId} onselect={(id) => void select(id)} />
   </section>
 
@@ -451,6 +515,25 @@
           </span>
           <button class="ghost tiny" disabled={busy} onclick={() => void undoLast()}>
             {undo.action.label}
+          </button>
+        </div>
+      {/if}
+      {#if resegmentConfirm && resegmentConfirm.sittingId === detail.id}
+        <div class="notice row wrap" data-resegment-confirm>
+          <span>{resegmentConfirm.message}</span>
+          <button
+            class="danger tiny"
+            disabled={busy}
+            onclick={() => void resegmentSitting(true)}
+          >
+            Discard and re-segment
+          </button>
+          <button
+            class="ghost tiny"
+            disabled={busy}
+            onclick={() => (resegmentConfirm = null)}
+          >
+            Cancel
           </button>
         </div>
       {/if}
@@ -475,16 +558,13 @@
             void edit(() => api.practice.assignSegment(segmentId, pieceId))}
           onkinds={(segmentId, body) =>
             void edit(() => api.practice.setSegmentKind(segmentId, body))}
+          ondisposition={(segmentId, disposition) =>
+            void edit(() => api.practice.setSegmentDisposition(segmentId, disposition))}
           onsplit={(segmentId, atMs) => void edit(() => api.practice.splitSegment(segmentId, atMs))}
           onmerge={(segmentId, otherId) =>
             void edit(() => api.practice.mergeSegments(segmentId, otherId))}
           onlabelpassage={(attemptIds, pieceId) => void labelPassage(attemptIds, pieceId)}
-          onresegment={async (confirm) => {
-            await edit(() => api.practice.resegment(detail!.id, confirm));
-            // Re-segmenting rebuilds the rows the matcher was measured against, so its panel is
-            // the one thing here that a refresh can legitimately move.
-            quality = await api.practice.identificationQuality().catch(() => quality);
-          }}
+          onresegment={(confirm) => void resegmentSitting(confirm)}
           onidentify={(segmentId, action) =>
             // Answering the matcher has no inverse. The label does come back, but the
             // `identification_outcomes` row recording the guess does not — a merge nulls it and nothing
@@ -583,5 +663,10 @@
 
   .window {
     gap: 0.35rem;
+  }
+
+  .include-ignored {
+    gap: 0.35rem;
+    cursor: pointer;
   }
 </style>

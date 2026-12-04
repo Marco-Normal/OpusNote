@@ -13,7 +13,7 @@ export const PRACTICE_KINDS: { id: PracticeKind; label: string }[] = [
   { id: 'section', label: 'Section' },
   { id: 'hands_separate', label: 'Hands separate' },
   { id: 'memory', label: 'From memory' },
-  { id: 'warm_up', label: 'Warm-up / technique' },
+  { id: 'warm_up', label: 'Warm-up' },
   { id: 'other', label: 'Other' },
 ];
 

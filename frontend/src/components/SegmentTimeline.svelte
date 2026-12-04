@@ -28,6 +28,7 @@
   import {
     type PieceSummary,
     type PracticeKind,
+    type SegmentDisposition,
     type SegmentSummary,
     type SittingDetail,
   } from '../lib/types';
@@ -41,6 +42,7 @@
       segmentId: number,
       body: { action: 'set' | 'accept' | 'decline'; kind?: PracticeKind | null },
     ) => void;
+    ondisposition: (segmentId: number, disposition: SegmentDisposition | null) => void;
     onsplit: (segmentId: number, atMs: number) => void;
     onmerge: (segmentId: number, otherId: number) => void;
     onresegment: (confirm: boolean) => void;
@@ -56,6 +58,7 @@
     busy,
     onassign,
     onkinds,
+    ondisposition,
     onsplit,
     onmerge,
     onresegment,
@@ -117,8 +120,10 @@
     );
   }
 
-  /** The label for a stored segment. */
+  /** The label for a stored segment. Dispositions never fall back to 'unidentified'. */
   function segmentName(segment: SegmentSummary): string {
+    if (segment.disposition === 'technique') return 'technique';
+    if (segment.disposition === 'ignored') return 'ignored';
     return (
       nameOf(segment.piece_id, {
         title: segment.piece_title,
@@ -410,7 +415,32 @@
     onsplit(segmentId, at);
   }
 
-  const labelled = $derived(detail.segments.filter((segment) => segment.piece_id !== null).length);
+  const labelled = $derived(
+    detail.segments.filter((segment) => segment.piece_id !== null || segment.disposition !== null)
+      .length,
+  );
+
+  const segmentsById = $derived(new Map(detail.segments.map((segment) => [segment.id, segment])));
+
+  function uniformDisposition(ids: readonly number[]): SegmentDisposition | null {
+    if (ids.length === 0) return null;
+    let shared: SegmentDisposition | null | undefined;
+    for (const id of ids) {
+      const disp = segmentsById.get(id)?.disposition ?? null;
+      if (disp === null) return null;
+      if (shared === undefined) shared = disp;
+      else if (shared !== disp) return null;
+    }
+    return shared ?? null;
+  }
+
+  function sessionLabel(row: { session: number; piece: string | null }): string {
+    if (row.piece !== null) return row.piece;
+    const ids = (detail.passages ?? [])
+      .filter((passage) => passage.session === row.session)
+      .flatMap((passage) => passage.attempt_ids);
+    return uniformDisposition(ids) ?? 'unidentified';
+  }
 
   /** Where an attempt sits in the stored order, for the "merge with previous" control. */
   const segmentIndex = $derived(
@@ -436,7 +466,7 @@
     <button
       class="ghost tiny"
       disabled={busy}
-      title="Recompute the boundaries from the notes, discarding them. Re-segmenting cannot be undone: the boundaries and labels it replaces are rebuilt from the notes."
+      title="Recompute the boundaries from the notes, discarding them. Re-segmenting cannot be undone: the boundaries, labels and disposition marks it replaces are rebuilt from the notes."
       onclick={() => onresegment(labelled > 0)}
     >
       Re-segment{labelled > 0 ? ' (discards labels)' : ''}
@@ -506,7 +536,7 @@
             {#if tint}
               <span class="swatch" style="background: {tint}" aria-hidden="true"></span>
             {/if}
-            <strong>{row.piece ?? 'unidentified'}</strong>
+            <strong>{sessionLabel(row)}</strong>
           </li>
         {:else if row.kind === 'passage'}
           <PassageRow
@@ -517,6 +547,7 @@
               composer_name: row.passage.composer_name,
               opus: row.passage.piece_opus,
             })}
+            disposition={uniformDisposition(row.passage.attempt_ids)}
             {pieces}
             {pieceNames}
             {busy}
@@ -538,6 +569,7 @@
             detailId={detail.id}
             {onassign}
             {onkinds}
+            {ondisposition}
             {onidentify}
             onSplitInput={(val) => {
               splitAt[segment.id] = val;

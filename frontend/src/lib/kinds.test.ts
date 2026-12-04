@@ -19,6 +19,7 @@ test('sight-reading is not a kind — the segment source already owns it', () =>
 
 test('a kind has words, and nothing reads as undefined on a screen', () => {
   assert.equal(practiceKindLabel('slow'), 'Slow');
+  assert.equal(practiceKindLabel('warm_up'), 'Warm-up');
   assert.equal(practiceKindLabel(null), 'Not characterised');
   assert.equal(practiceKindLabel('banjo'), 'banjo');
 });
