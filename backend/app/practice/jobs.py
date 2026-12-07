@@ -28,6 +28,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
+from .. import db
 from ..config import settings
 from . import store
 
@@ -162,7 +163,24 @@ class JobRunner:
         self._thread = threading.Thread(target=self._loop, name="practice-jobs", daemon=True)
         self._thread.start()
 
+    def warm(self) -> None:
+        """Warm the reference caches once when the worker thread starts."""
+        if self._stop.is_set():
+            return
+        try:
+            conn = db.connect(self._db_path)
+            try:
+                store.cached_references(conn)
+                store.cached_technique_references(conn)
+            finally:
+                conn.close()
+        except Exception as exc:  # noqa: BLE001 - warming must never kill the loop
+            log.warning("warming reference caches failed: %s", exc)
+            with self._lock:
+                self._last_error = f"{type(exc).__name__}: {exc}"
+
     def _loop(self) -> None:
+        self.warm()
         while not self._stop.is_set():
             try:
                 sitting_id = self._queue.get(timeout=self._sweep_s)

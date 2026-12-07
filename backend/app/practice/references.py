@@ -532,7 +532,9 @@ def cached_references(
         pooled = _pool_features(rows, local)
         inputs = {int(row["id"]): _reference_inputs(row) for row in rows}
     if version >= 0:
-        _REFERENCES[name] = (version, inputs, examples, local, pooled)
+        existing = _REFERENCES.get(name)
+        if existing is None or existing[0] <= version:
+            _REFERENCES[name] = (version, inputs, examples, local, pooled)
     return examples, local, pooled
 
 
@@ -608,7 +610,9 @@ def cached_technique_references(
         features = _features_from(rows, notes)
         inputs = {int(row["id"]): _reference_inputs(row) for row in rows}
     if version >= 0:
-        _TECHNIQUE_REFERENCES[name] = (version, inputs, prints, features)
+        existing = _TECHNIQUE_REFERENCES.get(name)
+        if existing is None or existing[0] <= version:
+            _TECHNIQUE_REFERENCES[name] = (version, inputs, prints, features)
     return prints, features
 
 

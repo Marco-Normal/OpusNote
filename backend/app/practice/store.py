@@ -93,6 +93,7 @@ from .references import (
     _segment_features,
     _updated_features,
     cached_references,
+    cached_technique_references,
     examples_from,
     forget_references,
     labelled_count,
