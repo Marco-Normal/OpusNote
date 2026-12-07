@@ -16,9 +16,10 @@ from typing import Iterator
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from sqlite3 import Connection
+from starlette.types import Scope
 
 from . import backup, hostinfo, piano, services, store
 from .adaptive.elo import MAX_LEVEL, MIN_LEVEL, selection_level
@@ -87,7 +88,7 @@ app.add_middleware(
 # repetitive text, so it costs a few milliseconds of CPU to take most of it off the wire.
 # `minimum_size` keeps the many small responses (a label's segment list, the status
 # heartbeat) from paying for a header they do not need.
-app.add_middleware(GZipMiddleware, minimum_size=1024)
+app.add_middleware(GZipMiddleware, minimum_size=1024, compresslevel=5)
 
 
 @app.exception_handler(CorruptJSON)
@@ -443,11 +444,31 @@ app.include_router(piano.router)
 piano.mount_samples(app)
 
 
-def mount_frontend() -> None:
+class _CachedStaticFiles(StaticFiles):
+    """Static file handler that sets Cache-Control headers for SPA assets and shell."""
+
+    async def get_response(self, path: str, scope: Scope) -> Response:
+        response = await super().get_response(path, scope)
+        if response.status_code < 400:
+            if path.startswith("assets/"):
+                response.headers["Cache-Control"] = "public, max-age=31536000, immutable"
+            elif (
+                path in ("", ".", "index.html")
+                or Path(str(getattr(response, "path", ""))).name == "index.html"
+            ):
+                response.headers["Cache-Control"] = "no-cache"
+        return response
+
+
+def mount_frontend(target_app: FastAPI = app, dist: Path | None = None) -> None:
     """Serve the built SPA when it exists (production-style single process)."""
-    dist = settings.frontend_dist
-    if dist.is_dir() and (dist / "index.html").exists():
-        app.mount("/", StaticFiles(directory=str(dist), html=True), name="frontend")
+    resolved_dist = dist if dist is not None else settings.frontend_dist
+    if resolved_dist.is_dir() and (resolved_dist / "index.html").exists():
+        target_app.mount(
+            "/",
+            _CachedStaticFiles(directory=str(resolved_dist), html=True),
+            name="frontend",
+        )
 
 
 mount_frontend()
