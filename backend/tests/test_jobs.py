@@ -20,7 +20,7 @@ import pytest
 
 from app import db
 from app.config import settings
-from app.practice import jobs, store
+from app.practice import jobs, portrait, references, store
 from app.practice.models import EventBatch, WireNote
 
 #: 2023-11-15, comfortably in the past, so a sitting created here is closed by the clock.
@@ -458,3 +458,85 @@ def test_a_sitting_with_no_notes_is_not_reported_as_preparing(fresh_db) -> None:
     body = store.sitting_detail(sitting_id, materialise=False)
     assert body.segments == []
     assert body.preparing is False, "nothing is on its way, so nothing may say it is"
+
+
+def test_loop_warms_reference_caches_on_startup(fresh_db, runner) -> None:
+    """Starting the worker loop warms reference caches without touching portraits."""
+    references._REFERENCES.clear()
+    references._TECHNIQUE_REFERENCES.clear()
+    portrait._PORTRAITS.clear()
+
+    runner._queue.put(None)
+    runner._loop()
+
+    db_key = str(settings.db_path)
+    assert db_key in references._REFERENCES
+    assert db_key in references._TECHNIQUE_REFERENCES
+    assert portrait._PORTRAITS == {}
+
+
+def test_loop_skips_warming_when_already_stopped(fresh_db, runner) -> None:
+    """If stop is already requested before _loop enters, warming does not run."""
+    references._REFERENCES.clear()
+    references._TECHNIQUE_REFERENCES.clear()
+
+    runner._stop.set()
+    runner._loop()
+
+    assert references._REFERENCES == {}
+    assert references._TECHNIQUE_REFERENCES == {}
+
+
+def test_warming_failure_records_last_error_without_crashing_loop(
+    fresh_db, runner, monkeypatch
+) -> None:
+    """A warming error is captured into last_error and leaves the loop running."""
+
+    def explode(_conn):
+        raise RuntimeError("cache boom")
+
+    monkeypatch.setattr(store, "cached_references", explode)
+
+    runner._queue.put(None)
+    runner._loop()
+
+    state = runner.state()
+    assert state.last_error == "RuntimeError: cache boom"
+
+
+def test_cached_references_monotonic_version_guard_prevents_stale_overwrite(
+    fresh_db, monkeypatch
+) -> None:
+    """A slower build at an older version must not overwrite a newer cached version."""
+    references._REFERENCES.clear()
+    references._TECHNIQUE_REFERENCES.clear()
+
+    conn = db.connect(settings.db_path)
+    try:
+        db_key = references._database_name(conn)
+        conn.execute("UPDATE reference_state SET version = 1 WHERE id = 1")
+        conn.commit()
+
+        real_labelled = references._labelled_rows
+        newer_ref_entry = (2, {}, [], {}, {})
+
+        def labelled_with_concurrent_update(connection):
+            references._REFERENCES[db_key] = newer_ref_entry
+            return real_labelled(connection)
+
+        monkeypatch.setattr(references, "_labelled_rows", labelled_with_concurrent_update)
+        references.cached_references(conn)
+        assert references._REFERENCES[db_key] is newer_ref_entry
+
+        real_technique = references._technique_rows
+        newer_tech_entry = (2, {}, [], {})
+
+        def technique_with_concurrent_update(connection):
+            references._TECHNIQUE_REFERENCES[db_key] = newer_tech_entry
+            return real_technique(connection)
+
+        monkeypatch.setattr(references, "_technique_rows", technique_with_concurrent_update)
+        references.cached_technique_references(conn)
+        assert references._TECHNIQUE_REFERENCES[db_key] is newer_tech_entry
+    finally:
+        conn.close()
