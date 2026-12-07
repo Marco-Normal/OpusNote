@@ -676,7 +676,8 @@ If you touch one of these, you own its complexity.
 | `store.rhythm` | the sittings and measured segments in the window, never `note_events`; the hour buckets are the same sitting rows | `tests/test_practice_rhythm.py`, `falsifications/forget_which_clock_the_hour_is_on.sh`, `falsifications/count_the_whole_sitting_in_its_start_hour.sh` |
 | `store.calendar` | the days in the requested window | `test_the_calendar_only_reads_its_own_window`, `test_the_calendar_still_answers_exactly_its_window` |
 | `store.awaiting_segments` | one indexed probe per sitting, on a **tick** (Phase 24) — never a click | `tests/test_jobs.py` |
-| `practice/jobs.py` | the work `ensure_segments` already costs, once per sitting, and only while it is queued or running | `tests/test_jobs.py` |
+| `practice/jobs.py` | the work `ensure_segments` already costs, once per sitting, and only while it is queued or running; `JobRunner.warm()` warms `cached_references` and `cached_technique_references` once in `_loop()` on startup (with monotonic version guards in `references.py`) | `tests/test_jobs.py`, `falsifications/skip_startup_reference_warm.sh` |
+| `autotag.identification_quality` | nothing on a hit (`_QUALITY_CACHE` via `_cached_quality_eval`, keyed on `db_name`, `reference_state.version`, `total_labelled`, matcher/sequence settings, and `attack_window_ms`; cleared by `forget_quality_cache` via `references.forget_references`), while `labelled_count`, `inferred`, and `_outcome_counts` stay live | `tests/test_autotag.py`, `falsifications/bypass_identification_quality_cache.sh` |
 | `store.segment_identification` | what the caller hands it; accept `examples`, `signatures`, `notes` rather than re-deriving | — |
 | `store.candidates_for_sitting` | the sitting's own segments, and its notes **once** | the note-read guard above |
 | `store._refresh_metrics` | the sitting's notes and its pedal stream, once each | metric equivalence in `tests/test_practice_metrics.py` |
@@ -687,6 +688,8 @@ If you touch one of these, you own its complexity.
 | `backup.iter_export_json` | one row and one 64 KiB buffer — never the document (R11) | `test_the_export_is_written_in_bounded_pieces`, `test_the_nightly_backup_does_not_build_the_whole_document`, `test_the_download_route_does_not_build_the_whole_document` |
 | `db.init_db` | startup only; it may run migrations | `tests/test_migration_upgrade.py` |
 | `practice/api.py` responses | the events in the sitting; gzip is on for ≥1 KB | — |
+| `main.GZipMiddleware`, `_CachedStaticFiles` | gzip (`compresslevel=5`, `minimum_size=1024`); `Cache-Control: public, max-age=31536000, immutable` on `/assets/*` and `no-cache` on `/` & `index.html` | `tests/test_static_caching.py`, `falsifications/drop_static_asset_cache_control.sh` |
+| `AppState.bootstrap`, `PracticeLogView.load` | parallel boot requests (`Promise.allSettled`, skipping duplicate `checkHeadlessCapture` in `startMidi` via `autoConnectMidi({ checkHeadless: false })`) & `openSelectedSitting` parallel with `identificationQuality`, `progressRatings`, and `systemStatus`; guarded against stale sitting reads by `LatestRequest` (`sittingGuard`) | `lib/requestGuard.test.ts`, `falsifications/allow_stale_request_guard.sh` |
 
 ---
 

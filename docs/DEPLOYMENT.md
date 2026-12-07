@@ -72,6 +72,7 @@ is the checklist. The parts worth understanding rather than copying:
 | `HighEfficiencyModeEnabled: false` | stops Memory Saver *discarding* the capture tab. Throttled timers are harmless: every note carries its own absolute timestamp, so a late batch still lands in the right sitting |
 | `snd_seq` in `modules-load.d` | Web MIDI enumerates the ALSA sequencer; without it the browser reports **no MIDI devices at all**, which looks exactly like broken hardware. `/api/host` reports `sequencer` so the two are distinguishable |
 | `logind` drop-in | a closed lid must not suspend the machine that is doing the logging |
+| `deploy/NetworkManager/conf.d/90-piano-wifi-powersave-off.conf` | installs `wifi.powersave = 2` into `/etc/NetworkManager/conf.d/` when NetworkManager is present, so Wi-Fi power-save does not stall LAN requests while the lid is closed. `deploy/install.sh` reloads NetworkManager with `systemctl reload NetworkManager` (never `restart`, so active Wi-Fi/SSH sessions stay up); takes effect on the next Wi-Fi reconnect or reboot (or `nmcli connection reload` and reconnect) when per-connection powersave is unset. Guarded by `deploy/install.test.sh` and `backend/tools/falsifications/re_enable_wifi_powersave.sh` |
 | `SRT_MAX_UPLOAD_MB` (512) | enforced while writing, so a mis-drag from another machine cannot fill the notebook's disk |
 
 ### Reaching it from another machine
@@ -103,6 +104,12 @@ Two things that catch people out:
 - **Opening the port.** Mint ships `ufw` installed but inactive. If the main computer
   cannot connect at all, check `sudo ufw status` on the notebook and allow 8000 from
   your network; the installer does this when a firewall is present.
+- **Wi-Fi power-save.** `deploy/install.sh` installs
+  `deploy/NetworkManager/conf.d/90-piano-wifi-powersave-off.conf` (`wifi.powersave = 2`)
+  into `/etc/NetworkManager/conf.d/` and runs `systemctl reload NetworkManager` (never
+  `restart`, which is unsafe over SSH). It takes effect on the next Wi-Fi reconnect or
+  reboot (or `nmcli connection reload` followed by reconnecting) when per-connection
+  powersave is unset.
 
 ### What the LAN may do
 
