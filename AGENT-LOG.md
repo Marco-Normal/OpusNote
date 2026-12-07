@@ -5092,3 +5092,25 @@ Did:
 Contract: no schema change, no endpoint change, no UI attribute/data-hook regression.
 
 Verified: `./check.sh --fast`; e2e scenarios `repertoire`, `playback`, `log`, `bench`.
+
+## 2026-12-07 — assistant — reduce LAN latency, add caching, and disable Wi-Fi power-save
+
+Scope:
+- `deploy/NetworkManager/conf.d/90-piano-wifi-powersave-off.conf` (new), `deploy/install.sh`, `deploy/install.test.sh` (new), `check.sh`, `deploy/README.md`, `docs/DEPLOYMENT.md`
+- `backend/app/practice/autotag.py`, `backend/app/practice/references.py`, `backend/tests/test_autotag.py`
+- `backend/app/main.py`, `backend/tests/test_static_caching.py` (new)
+- `backend/app/practice/jobs.py`, `backend/app/practice/store.py`, `backend/tests/test_jobs.py`
+- `frontend/src/App.svelte`, `frontend/src/lib/state.svelte.ts`, `frontend/src/components/PracticeLogView.svelte`, `frontend/src/lib/requestGuard.ts` (new), `frontend/src/lib/requestGuard.test.ts` (new)
+- `backend/tools/falsifications/{re_enable_wifi_powersave,bypass_identification_quality_cache,drop_static_asset_cache_control,skip_startup_reference_warm,allow_stale_request_guard}.sh` (new), `docs/PERFORMANCE.md`
+
+Did:
+- **Wi-Fi power-save drop-in (deploy):** Added `deploy/NetworkManager/conf.d/90-piano-wifi-powersave-off.conf` (`wifi.powersave = 2`) and wired `install_nm_dropin` / `nm_dropin_source` / `nm_dropin_target` into `deploy/install.sh`, reloading active NetworkManager via `systemctl reload NetworkManager` (never `restart`, safe over SSH) and running `deploy/install.test.sh` from `check.sh`.
+- **Leave-one-out quality cache (`autotag.py`):** Added `_QUALITY_CACHE`, `_QualityEval`, `_quality_cache_key`, `_cached_quality_eval`, and `forget_quality_cache()` (invoked from `references.forget_references()`) so `autotag.identification_quality` reuses the leave-one-out evaluation keyed on `db_name`, `reference_state.version`, `total_labelled`, matcher/sequence settings, and `attack_window_ms`, while `labelled_count`, `inferred`, and `_outcome_counts` remain live queries.
+- **Static SPA caching & gzip tuning (`main.py`):** Tuned `GZipMiddleware` to `compresslevel=5` (`minimum_size=1024`) and added `_CachedStaticFiles` (mounted in `mount_frontend()`) serving `Cache-Control: public, max-age=31536000, immutable` on `/assets/*` and `no-cache` on `/` and `index.html`.
+- **Startup cache warming (`practice/jobs.py` & `references.py`):** Added `JobRunner.warm()` called once at the start of `JobRunner._loop()` to pre-warm `store.cached_references` and `store.cached_technique_references` in the background, paired with monotonic version guards (`existing is None or existing[0] <= version`) in `references.cached_references` and `references.cached_technique_references`.
+- **Parallel frontend boot & stale-read guard (`AppState`, `PracticeLogView`):** Parallelized `AppState.bootstrap` via `Promise.allSettled` (returning `Promise<boolean>` so `App.svelte`'s `boot()` gates `startMidi()` and avoids a duplicate `checkHeadlessCapture()` call via `autoConnectMidi({ checkHeadless: false })`), ran `openSelectedSitting()` concurrently with `identificationQuality`, `progressRatings`, and `systemStatus` in `PracticeLogView.load`, and added `LatestRequest` (`sittingGuard`) in `requestGuard.ts` to drop out-of-order sitting responses.
+- **Falsification & docs:** Added the five break scripts under `backend/tools/falsifications/` and recorded the new complexity/deploy entries in `docs/PERFORMANCE.md`, `docs/DEPLOYMENT.md`, and `deploy/README.md`.
+
+Contract: no schema change, no endpoint payload change. `_CachedStaticFiles` adds `Cache-Control` headers on SPA responses, and `deploy/install.sh` installs a NetworkManager drop-in when `/etc/NetworkManager` is present.
+
+Verified: `backend/.venv/bin/python backend/tools/check_docs.py`; `./check.sh --fast`.
