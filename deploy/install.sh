@@ -10,6 +10,7 @@ APP_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SERVICE_USER="${SERVICE_USER:-${SUDO_USER:-$(id -un)}}"
 PORT="${PORT:-8000}"
 DATA_DIR="${DATA_DIR:-/home/$SERVICE_USER/.local/share/piano-ecosystem}"
+NM_CONF_ROOT="${NM_CONF_ROOT:-/etc/NetworkManager}"
 SERVICE_GROUP="$(id -gn "$SERVICE_USER")"
 CHECK_ONLY=0
 [ "${1:-}" = "--check" ] && CHECK_ONLY=1
@@ -53,18 +54,44 @@ mdns_name() {
   fi
 }
 
+nm_dropin_source() {
+  printf '%s/deploy/NetworkManager/conf.d/90-piano-wifi-powersave-off.conf' "$APP_DIR"
+}
+
+nm_dropin_target() {
+  local nm_root="${1:-$NM_CONF_ROOT}"
+  printf '%s/conf.d/90-piano-wifi-powersave-off.conf' "$nm_root"
+}
+
+install_nm_dropin() {
+  local nm_root="${1:-$NM_CONF_ROOT}"
+  if [ -d "$nm_root" ]; then
+    install -d "$nm_root/conf.d"
+    install -m 644 "$(nm_dropin_source)" "$(nm_dropin_target "$nm_root")"
+    systemctl is-active --quiet NetworkManager && systemctl reload NetworkManager || true
+  else
+    echo "    $nm_root not found; skipping Wi-Fi power-save drop-in"
+  fi
+}
+
 # shellcheck source=deploy/browser.sh
 . "$APP_DIR/deploy/browser.sh"
 
 BROWSER="$(browser_command || true)"
 POLICY_DIR="$(browser_policy_dir "$BROWSER" || true)"
 
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then
 if [ "$CHECK_ONLY" = 1 ]; then
   echo "app dir        : $APP_DIR"
   echo "service user   : $SERVICE_USER ($SERVICE_GROUP)"
   echo "port           : $PORT"
   echo "data directory : $DATA_DIR"
   echo "capture unit   : /etc/systemd/system/piano-midi-capture.service (headless ALSA)"
+  if [ -d "$NM_CONF_ROOT" ]; then
+    echo "NetworkManager : $(nm_dropin_target "$NM_CONF_ROOT") (wifi.powersave = 2)"
+  else
+    echo "NetworkManager : skipped ($NM_CONF_ROOT not found)"
+  fi
   echo "browser        : $(browser_label "$BROWSER")"
   echo "  command      : ${BROWSER:-<none>}"
   echo "  policy dir   : ${POLICY_DIR:-<not applicable>}"
@@ -175,6 +202,9 @@ install -d /etc/systemd/logind.conf.d
 install -m 644 "$APP_DIR/deploy/logind/50-piano.conf" /etc/systemd/logind.conf.d/50-piano.conf
 systemctl restart systemd-logind || true
 
+echo "==> Wi-Fi power-save (NetworkManager)"
+install_nm_dropin
+
 echo "==> Browser policy (MIDI and microphone auto-grant for localhost, Memory Saver off)"
 if [ -n "$POLICY_DIR" ]; then
   install -d "$POLICY_DIR"
@@ -241,3 +271,4 @@ echo "Check it with:  curl -s localhost:$PORT/api/host"
 echo "  \"sequencer\": true and CASIO in \"clients\" means the piano is visible."
 echo "Capture log:    journalctl -u piano-midi-capture -f"
 echo "Kiosk log:      ~/.local/state/piano-kiosk.log"
+fi
