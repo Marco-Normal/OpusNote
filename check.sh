@@ -138,6 +138,7 @@ frontend npm test
 # microphone stayed refused on the notebook with every tier green: nothing here looked at it.
 step "deploy tests"
 bash "$ROOT/deploy/browser.test.sh"
+bash "$ROOT/deploy/install.test.sh"
 
 # The standing rule in docs/ECOSYSTEM.md says a change is not done until the documents it
 # invalidates are updated in the same commit. That was a habit until this step existed, and the
