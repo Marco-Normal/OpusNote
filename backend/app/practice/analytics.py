@@ -25,8 +25,8 @@ from .store_core import (
     _find_sitting,
     active_sitting_sql,
     effective_sitting_duration_ms_sql,
+    effective_sitting_note_count_sql,
     list_sittings_conn,
-    non_ignored_note_sql,
 )
 
 def _minutes(seconds: float | None) -> float:
@@ -60,7 +60,8 @@ def calendar(conn: sqlite3.Connection, days: int) -> list[CalendarDay]:
         f"""
         SELECT s.local_date AS date,
                COUNT(*) AS sittings,
-               SUM({effective_sitting_duration_ms_sql("s")}) / 60000.0 AS minutes
+               SUM({effective_sitting_duration_ms_sql("s")}) / 60000.0 AS minutes,
+               SUM({effective_sitting_note_count_sql("s")}) AS notes
         FROM sittings s
         WHERE s.local_date >= ? AND {active_s}
         GROUP BY s.local_date
@@ -68,14 +69,7 @@ def calendar(conn: sqlite3.Connection, days: int) -> list[CalendarDay]:
         """,
         (since,),
     ).fetchall()
-    note_rows = conn.execute(
-        f"SELECT s.local_date AS date, COUNT(*) AS notes"
-        f" FROM note_events e JOIN sittings s ON s.id = e.sitting_id"
-        f" WHERE s.local_date >= ? AND {active_s} AND {non_ignored_note_sql('e')}"
-        f" GROUP BY s.local_date",
-        (since,),
-    ).fetchall()
-    notes_by_date = {row["date"]: int(row["notes"]) for row in note_rows}
+    notes_by_date = {row["date"]: int(row["notes"] or 0) for row in days_rows}
     # What was written down, kept as its own series. The practice domain reads the
     # journal here for the same reason `by_piece` already does: "how long did I
     # practise" is a question about the whole log, and the journal is part of it.
@@ -291,16 +285,13 @@ def sources(conn: sqlite3.Connection, days: int) -> list[SourceSplit]:
         f"""
         SELECT s.source,
                SUM({effective_sitting_duration_ms_sql("s")}) / 60000.0 AS minutes,
-               (SELECT COUNT(*) FROM note_events e JOIN sittings s2 ON s2.id = e.sitting_id
-                 WHERE s2.source = s.source AND s2.local_date >= ?
-                   AND {active_sitting_sql("s2")}
-                   AND {non_ignored_note_sql("e")}) AS notes
+               COALESCE(SUM({effective_sitting_note_count_sql("s")}), 0) AS notes
         FROM sittings s
         WHERE s.local_date >= ? AND {active_sitting_sql("s")}
         GROUP BY s.source
         ORDER BY minutes DESC
         """,
-        (since, since),
+        (since,),
     ).fetchall()
     return [
         SourceSplit(
@@ -443,10 +434,7 @@ def summary(conn: sqlite3.Connection, days: int = 30, recent: int = 10) -> Analy
         f"""
         SELECT COALESCE(SUM({effective_sitting_duration_ms_sql("s")}), 0) / 60000.0 AS minutes,
                MAX(s.ended_ms) AS last_ms,
-               (SELECT COUNT(*) FROM note_events e
-                 JOIN sittings s2 ON s2.id = e.sitting_id
-                 WHERE {active_sitting_sql("s2")}
-                   AND {non_ignored_note_sql("e")}) AS notes
+               COALESCE(SUM({effective_sitting_note_count_sql("s")}), 0) AS notes
         FROM sittings s
         WHERE {active_sitting_sql("s")}
         """

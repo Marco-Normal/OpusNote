@@ -5114,3 +5114,19 @@ Did:
 Contract: no schema change, no endpoint payload change. `_CachedStaticFiles` adds `Cache-Control` headers on SPA responses, and `deploy/install.sh` installs a NetworkManager drop-in when `/etc/NetworkManager` is present.
 
 Verified: `backend/.venv/bin/python backend/tools/check_docs.py`; `./check.sh --fast`.
+
+## 2026-12-07 — assistant — eliminate O(notes * segments) SQLite regression in note counts
+
+Scope: `backend/app/practice/store_core.py`, `backend/app/practice/analytics.py`,
+`backend/tests/test_practice_store.py`,
+`backend/tools/falsifications/check_ignored_segments_per_note.sh` (new), `docs/PERFORMANCE.md`.
+
+Did:
+- **Root cause:** Commit `8ecdc9b` added `non_ignored_note_sql('e')` (`NOT EXISTS` over `segments` checking `e.onset_ms BETWEEN _ig_seg.start_ms AND _ig_seg.end_ms`) to `list_sittings_conn`, `analytics.calendar`, `analytics.sources`, and `analytics.summary`. On SQLite that executes a per-note correlated subquery over `segments` (`O(notes * segments_per_sitting)`), driving lifetime totals to **733.6 ms** and `list_sittings(50)` to **490.2 ms** on the 512k-note fixture.
+- **Fix (`store_core.py`, `analytics.py`):** Added `effective_sitting_note_count_sql(alias="s")`, which subtracts the count of notes inside `disposition = 'ignored'` segments from the sitting's covering-index `note_events` count. Wired it into `list_sittings_conn` (when `include_ignored=False`), folded it directly into `calendar`'s `days_rows` query (dropping the separate `note_rows` join), and replaced the correlated `note_events` subqueries in `sources` and `summary` with `COALESCE(SUM(effective_sitting_note_count_sql("s")), 0)`. Retained `non_ignored_note_sql` for `portrait.py`.
+- **Benchmarks (512k-note fixture):** Lifetime totals **733.6 ms -> 10.7 ms**; `list_sittings(50)` **490.2 ms -> 10.4 ms**.
+- **Tests & falsification:** Added `test_effective_sitting_note_counts_match_across_list_calendar_sources_and_summary` and `test_summary_and_sittings_note_counts_do_not_scan_segments_per_note` (via `set_progress_handler(..., 50)`) in `backend/tests/test_practice_store.py`, plus `backend/tools/falsifications/check_ignored_segments_per_note.sh` and §3 updates in `docs/PERFORMANCE.md`.
+
+Contract: no schema change, no API payload change; exact note counts preserved across active, technique, partially-ignored, and all-ignored sittings.
+
+Verified: `backend/tools/falsify.sh backend/tools/falsifications/check_ignored_segments_per_note.sh`; `backend/.venv/bin/python backend/tools/check_docs.py`; `./check.sh --fast`.

@@ -75,6 +75,23 @@ def effective_sitting_duration_ms_sql(alias: str = "s") -> str:
     )
 
 
+def effective_sitting_note_count_sql(alias: str = "s") -> str:
+    """SQL expression for a sitting's non-ignored note count.
+
+    Subtracts notes in ``disposition = 'ignored'`` segments from the sitting's
+    covering-index note count instead of running a per-note ``NOT EXISTS`` subquery
+    over ``segments``, which is O(notes * segments_per_sitting).
+    """
+    return (
+        f"MAX(0, (SELECT COUNT(*) FROM note_events e WHERE e.sitting_id = {alias}.id)"
+        f" - COALESCE((SELECT SUM((SELECT COUNT(*) FROM note_events e"
+        f" WHERE e.sitting_id = _ig_n.sitting_id"
+        f" AND e.onset_ms BETWEEN _ig_n.start_ms AND _ig_n.end_ms))"
+        f" FROM segments _ig_n WHERE _ig_n.sitting_id = {alias}.id"
+        f" AND _ig_n.disposition = 'ignored'), 0))"
+    )
+
+
 def non_ignored_note_sql(alias: str = "e") -> str:
     """SQL predicate excluding notes whose onset falls within an ignored segment."""
     return (
@@ -421,7 +438,11 @@ def list_sittings_conn(
     a CTE first is what makes the limit load-bearing — 686 → 686 on the same fixture.
     """
     where_clause = "" if include_ignored else f"WHERE {active_sitting_sql('s')}"
-    note_filter = "" if include_ignored else f" AND {non_ignored_note_sql('e')}"
+    note_count_expr = (
+        "(SELECT COUNT(*) FROM note_events e WHERE e.sitting_id = r.id)"
+        if include_ignored
+        else effective_sitting_note_count_sql("r")
+    )
     seg_filter = (
         ""
         if include_ignored
@@ -446,7 +467,7 @@ def list_sittings_conn(
                r.ended_at,
                r.local_date,
                r.source,
-               (SELECT COUNT(*) FROM note_events e WHERE e.sitting_id = r.id{note_filter}) AS note_count,
+               {note_count_expr} AS note_count,
                (SELECT COUNT(*) FROM segments g WHERE g.sitting_id = r.id{seg_filter}) AS segment_count,
                {duration_expr} AS duration_s
         FROM recent r

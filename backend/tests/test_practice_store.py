@@ -1511,3 +1511,132 @@ def test_offer_practice_kinds_and_passages_exclude_dispositions(fresh_db) -> Non
     assert len(detail_one.passages) == 1
     assert detail_one.passages[0].attempt_ids == [segments[0].id]
 
+
+def test_effective_sitting_note_counts_match_across_list_calendar_sources_and_summary(
+    fresh_db, conn
+) -> None:
+    """Active, technique, partially-ignored, and all-ignored sittings report exact note counts."""
+    today = store._today()
+    yesterday = today - timedelta(days=1)
+
+    def insert_sitting(day, hour: int, source: str, onsets_ms: list[int]) -> int:
+        start_ms = int(datetime.combine(day, datetime.min.time()).timestamp() * 1000) + hour * 3_600_000
+        end_ms = start_ms + max(onsets_ms, default=0) + 1_000
+        cur = conn.execute(
+            "INSERT INTO sittings (started_ms, ended_ms, started_at, ended_at, local_date, source)"
+            " VALUES (?, ?, ?, ?, ?, ?)",
+            (start_ms, end_ms, store.utc_text(start_ms), store.utc_text(end_ms), day.isoformat(), source),
+        )
+        sid = int(cur.lastrowid)
+        for idx, onset in enumerate(onsets_ms):
+            conn.execute(
+                "INSERT INTO note_events (sitting_id, onset_ms, duration_ms, pitch, velocity, channel)"
+                " VALUES (?, ?, 200, ?, 70, 0)",
+                (sid, onset, 60 + (idx % 12)),
+            )
+        conn.commit()
+        return sid
+
+    def insert_seg(sid: int, start_ms: int, end_ms: int, disposition: str | None) -> None:
+        conn.execute(
+            "INSERT INTO segments (sitting_id, start_ms, end_ms, disposition) VALUES (?, ?, ?, ?)",
+            (sid, start_ms, end_ms, disposition),
+        )
+        conn.commit()
+
+    # 1) Yesterday, web_midi: active sitting (4 notes, 1 active segment).
+    active_sid = insert_sitting(yesterday, 10, "web_midi", [0, 500, 1_000, 1_500])
+    insert_seg(active_sid, 0, 2_000, None)
+
+    # 2) Yesterday, sight_reading: technique sitting (3 notes, 1 technique segment).
+    tech_sid = insert_sitting(yesterday, 12, "sight_reading", [0, 400, 800])
+    insert_seg(tech_sid, 0, 1_000, "technique")
+
+    # 3) Today, web_midi: partially-ignored sitting (6 notes: 2 ignored in [0..1_000], 4 active in [5_000..8_000]).
+    partial_sid = insert_sitting(today, 14, "web_midi", [0, 800, 5_000, 5_500, 6_000, 7_000])
+    insert_seg(partial_sid, 0, 1_000, "ignored")
+    insert_seg(partial_sid, 5_000, 8_000, None)
+
+    # 4) Today, sight_reading: all-ignored sitting (5 notes, all ignored) -> excluded everywhere by default.
+    ignored_sid = insert_sitting(today, 16, "sight_reading", [0, 300, 600, 900, 1_200])
+    insert_seg(ignored_sid, 0, 2_000, "ignored")
+
+    filtered = store.list_sittings_conn(conn, limit=20)
+    assert [(row.id, row.note_count) for row in filtered] == [
+        (partial_sid, 4),
+        (tech_sid, 3),
+        (active_sid, 4),
+    ]
+
+    with_ignored = store.list_sittings_conn(conn, limit=20, include_ignored=True)
+    assert [(row.id, row.note_count) for row in with_ignored] == [
+        (ignored_sid, 5),
+        (partial_sid, 6),
+        (tech_sid, 3),
+        (active_sid, 4),
+    ]
+
+    cal = {day.date: day.notes for day in store.calendar(conn, 7)}
+    assert cal[yesterday.isoformat()] == 7
+    assert cal[today.isoformat()] == 4
+
+    by_source = {row.source: row.notes for row in store.sources(conn, 7)}
+    assert by_source == {"web_midi": 8, "sight_reading": 3}
+
+    summary = store.summary(conn, days=30, recent=10)
+    assert summary.total_notes == 11
+    assert [(row.id, row.note_count) for row in summary.recent] == [
+        (partial_sid, 4),
+        (tech_sid, 3),
+        (active_sid, 4),
+    ]
+
+
+def test_summary_and_sittings_note_counts_do_not_scan_segments_per_note(
+    fresh_db, conn
+) -> None:
+    """Note counting must not run a per-note subquery over segments (O(notes * segments))."""
+    today = store._today()
+    start_ms = int(datetime.combine(today, datetime.min.time()).timestamp() * 1000) + 12 * 3_600_000
+    end_ms = start_ms + 1_000 * 50 + 20_000
+    cur = conn.execute(
+        "INSERT INTO sittings (started_ms, ended_ms, started_at, ended_at, local_date, source)"
+        " VALUES (?, ?, ?, ?, ?, 'web_midi')",
+        (start_ms, end_ms, store.utc_text(start_ms), store.utc_text(end_ms), today.isoformat()),
+    )
+    sitting_id = int(cur.lastrowid)
+    # Place notes after the segment range [0..5_000] so any per-note scan over
+    # idx_segments_sitting(sitting_id, start_ms) visits every segment row.
+    conn.executemany(
+        "INSERT INTO note_events (sitting_id, onset_ms, duration_ms, pitch, velocity, channel)"
+        " VALUES (?, ?, 40, ?, 70, 0)",
+        [(sitting_id, 10_000 + idx * 50, 60 + (idx % 12)) for idx in range(1_000)],
+    )
+    conn.execute(
+        "INSERT INTO segments (sitting_id, start_ms, end_ms, disposition) VALUES (?, 0, 50, NULL)",
+        (sitting_id,),
+    )
+    conn.commit()
+
+    def measure() -> int:
+        def run() -> None:
+            store.summary(conn, days=30)
+            store.list_sittings_conn(conn, limit=10)
+
+        run()  # warm statement cache / WAL state
+        return _work(conn, run, step=50)
+
+    before = measure()
+
+    conn.executemany(
+        "INSERT INTO segments (sitting_id, start_ms, end_ms, disposition) VALUES (?, ?, ?, NULL)",
+        [(sitting_id, 100 + idx * 100, 100 + idx * 100 + 50) for idx in range(40)],
+    )
+    conn.commit()
+
+    after = measure()
+    assert after < before * 1.5, (
+        "summary/list_sittings_conn scaled with non-ignored segment count: "
+        f"{before} ticks before, {after} ticks after adding 40 segments"
+    )
+
