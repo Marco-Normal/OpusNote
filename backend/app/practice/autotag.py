@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import collections
 import sqlite3
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable, Literal, Sequence
 
@@ -14,8 +15,10 @@ from . import shingles
 from . import store as _store
 from .models import AutotagReport, IdentificationQuality, SegmentCandidate, SegmentSummary
 from .references import (
+    _database_name,
     _labelled_rows,
     _pooled_signatures,
+    _reference_version,
     cached_references,
     cached_technique_references,
     examples_from,
@@ -650,6 +653,189 @@ def autotag_unlabelled(db_path: Path | None = None) -> AutotagReport:
         return _autotag_rows(conn, rows)
 
 
+@dataclass(frozen=True)
+class _QualityEval:
+    """Cached leave-one-out quality evaluation, independent of live outcome counts."""
+
+    evaluated: int
+    skipped: int
+    correct_top: int
+    correct_top3: int
+    auto_attempted: int
+    auto_correct: int
+    offered_attempted: int
+    offered_correct: int
+    unresolved: int
+    notes: tuple[str, ...]
+
+
+#: Leave-one-out quality cache, keyed by database file and validated by
+#: ``reference_state.version`` plus the matcher and sequence settings that produced it.
+_QUALITY_CACHE: dict[str, tuple[int, tuple, _QualityEval]] = {}
+
+
+def forget_quality_cache() -> None:
+    """Drop every cached quality evaluation — a rebuilt file must not answer for the old one."""
+    _QUALITY_CACHE.clear()
+
+
+def _quality_cache_key(db_name: str, version: int, total_labelled: int) -> tuple:
+    return (
+        db_name,
+        version,
+        total_labelled,
+        _store.settings.autotag_quality_limit,
+        _store.settings.autotag_score_auto,
+        _store.settings.autotag_score_prompt,
+        _store.settings.autotag_min_margin,
+        _store.settings.autotag_min_notes,
+        _store.settings.autotag_containment_weight,
+        _store.settings.autotag_sequence_switch,
+        _store.settings.autotag_sequence_temperature,
+        _store.settings.autotag_auto_probability,
+        _store.settings.autotag_prompt_probability,
+        _store.settings.autotag_unknown_score,
+        _store.settings.attack_window_ms,
+    )
+
+
+def _evaluate_quality(
+    conn: sqlite3.Connection, labelled: list[sqlite3.Row]
+) -> _QualityEval:
+    considered = labelled[-_store.settings.autotag_quality_limit :]
+    evaluated = len(considered)
+    skipped = len(labelled) - evaluated
+    examples, local, pooled = cached_references(conn)
+    prints = {example.segment_id: example.fingerprint for example in examples}
+
+    notes: list[str] = []
+    if skipped:
+        notes.append(
+            f"evaluated the newest {evaluated} labelled segments; "
+            f"{skipped} older ones were left out to keep the report quick"
+        )
+
+    # Rank every segment first: the sequence reads a whole sitting at once, so the
+    # per-segment work has to be done before any band is decided. Without this pass
+    # the report would measure the scorer the app no longer uses.
+    ranked: dict[int, Identification] = {}
+    for row in considered:
+        segment_id = int(row["id"])
+        truth = int(row["piece_id"])
+        # Leave-one-out over the pooled signatures too: the segment being asked about
+        # must not be part of the evidence that answers it.
+        signatures = {piece: sig for piece, sig in pooled.items() if piece != truth}
+        remainder = pooled[truth] - local[segment_id]
+        if remainder:
+            signatures[truth] = remainder
+        ranked[segment_id] = identify(
+            prints[segment_id],
+            [example for example in examples if example.segment_id != segment_id],
+            score_auto=_store.settings.autotag_score_auto,
+            score_prompt=_store.settings.autotag_score_prompt,
+            min_margin=_store.settings.autotag_min_margin,
+            min_notes=_store.settings.autotag_min_notes,
+            shares=_shares(local[segment_id], signatures),
+            containment_weight=_store.settings.autotag_containment_weight,
+        )
+
+    chains: list[list[sqlite3.Row]] = []
+    for row in considered:
+        if not chains or int(chains[-1][-1]["sitting_id"]) != int(row["sitting_id"]):
+            chains.append([])
+        chains[-1].append(row)
+
+    correct_top = 0
+    correct_top3 = 0
+    auto_attempted = 0
+    auto_correct = 0
+    offered_attempted = 0
+    offered_correct = 0
+    unresolved = 0
+
+    for chain in chains:
+        beliefs = _decode_sitting(
+            [int(row["id"]) for row in chain],
+            ranked={
+                segment_id: identification.candidates
+                for segment_id, identification in ranked.items()
+            },
+            note_counts={
+                int(row["id"]): prints[int(row["id"])].note_count for row in chain
+            },
+            unknown_score=_store.settings.autotag_unknown_score,
+        )
+        for row in chain:
+            segment_id = int(row["id"])
+            truth = int(row["piece_id"])
+            belief = beliefs[segment_id]
+            ordered = _chosen_first(ranked[segment_id].candidates, belief.chosen)
+            top = belief.chosen
+            correct_top += int(top == truth)
+            correct_top3 += int(
+                truth in [candidate.piece_id for candidate in ordered[:3]]
+            )
+            band, _reason = _sequence_verdict(belief, ranked[segment_id])
+            if band == "auto":
+                auto_attempted += 1
+                auto_correct += int(top == truth)
+            elif band == "suggest":
+                offered_attempted += 1
+                offered_correct += int(top == truth)
+            else:
+                unresolved += 1
+
+    return _QualityEval(
+        evaluated=evaluated,
+        skipped=skipped,
+        correct_top=correct_top,
+        correct_top3=correct_top3,
+        auto_attempted=auto_attempted,
+        auto_correct=auto_correct,
+        offered_attempted=offered_attempted,
+        offered_correct=offered_correct,
+        unresolved=unresolved,
+        notes=tuple(notes),
+    )
+
+
+def _cached_quality_eval(
+    conn: sqlite3.Connection, total_labelled: int
+) -> _QualityEval:
+    db_name = _database_name(conn)
+    version = _reference_version(conn)
+    key = _quality_cache_key(db_name, version, total_labelled)
+    if version >= 0:
+        existing = _QUALITY_CACHE.get(db_name)
+        if existing is not None and existing[0] == version and existing[1] == key:
+            return existing[2]
+
+    labelled = _labelled_rows(conn)
+    if len(labelled) < 2:
+        return _QualityEval(
+            evaluated=0,
+            skipped=0,
+            correct_top=0,
+            correct_top3=0,
+            auto_attempted=0,
+            auto_correct=0,
+            offered_attempted=0,
+            offered_correct=0,
+            unresolved=0,
+            notes=(
+                "Two labelled segments are the minimum: with one there is nothing to "
+                "compare it against.",
+            ),
+        )
+
+    eval_result = _evaluate_quality(conn, labelled)
+    if version >= 0:
+        existing = _QUALITY_CACHE.get(db_name)
+        if existing is None or existing[0] <= version:
+            _QUALITY_CACHE[db_name] = (version, key, eval_result)
+    return eval_result
+
+
 def identification_quality(db_path: Path | None = None) -> IdentificationQuality:
     """How good the matcher is on *your* library, measured by hiding each label.
 
@@ -676,98 +862,38 @@ def identification_quality(db_path: Path | None = None) -> IdentificationQuality
         # The *count* is of everything you have tagged; the *work* is bounded by the
         # cap, and the report says so rather than presenting a sample as the whole.
         total_labelled = labelled_count(conn)
-        labelled = _labelled_rows(conn)
         inferred = int(
             conn.execute(
                 "SELECT COUNT(*) FROM segments WHERE identified_by = 'similarity'"
             ).fetchone()[0]
         )
-        quality = IdentificationQuality(
+        outcomes = _outcome_counts(conn)
+        if total_labelled < 2:
+            return IdentificationQuality(
+                labelled=total_labelled,
+                inferred=inferred,
+                **outcomes,
+                notes=[
+                    "Two labelled segments are the minimum: with one there is nothing to "
+                    "compare it against."
+                ],
+            )
+        eval_result = _cached_quality_eval(conn, total_labelled)
+        return IdentificationQuality(
             labelled=total_labelled,
+            evaluated=eval_result.evaluated,
+            skipped=eval_result.skipped,
+            correct_top=eval_result.correct_top,
+            correct_top3=eval_result.correct_top3,
+            auto_attempted=eval_result.auto_attempted,
+            auto_correct=eval_result.auto_correct,
+            offered_attempted=eval_result.offered_attempted,
+            offered_correct=eval_result.offered_correct,
+            unresolved=eval_result.unresolved,
             inferred=inferred,
-            **_outcome_counts(conn),
+            **outcomes,
+            notes=list(eval_result.notes),
         )
-        if len(labelled) < 2:
-            quality.notes.append(
-                "Two labelled segments are the minimum: with one there is nothing to "
-                "compare it against."
-            )
-            return quality
-
-        considered = labelled[-_store.settings.autotag_quality_limit :]
-        quality.evaluated = len(considered)
-        quality.skipped = len(labelled) - len(considered)
-        examples, local, pooled = cached_references(conn)
-        prints = {example.segment_id: example.fingerprint for example in examples}
-
-        if quality.skipped:
-            quality.notes.append(
-                f"evaluated the newest {quality.evaluated} labelled segments; "
-                f"{quality.skipped} older ones were left out to keep the report quick"
-            )
-
-        # Rank every segment first: the sequence reads a whole sitting at once, so the
-        # per-segment work has to be done before any band is decided. Without this pass
-        # the report would measure the scorer the app no longer uses.
-        ranked: dict[int, Identification] = {}
-        for row in considered:
-            segment_id = int(row["id"])
-            truth = int(row["piece_id"])
-            # Leave-one-out over the pooled signatures too: the segment being asked about
-            # must not be part of the evidence that answers it.
-            signatures = {piece: sig for piece, sig in pooled.items() if piece != truth}
-            remainder = pooled[truth] - local[segment_id]
-            if remainder:
-                signatures[truth] = remainder
-            ranked[segment_id] = identify(
-                prints[segment_id],
-                [example for example in examples if example.segment_id != segment_id],
-                score_auto=_store.settings.autotag_score_auto,
-                score_prompt=_store.settings.autotag_score_prompt,
-                min_margin=_store.settings.autotag_min_margin,
-                min_notes=_store.settings.autotag_min_notes,
-                shares=_shares(local[segment_id], signatures),
-                containment_weight=_store.settings.autotag_containment_weight,
-            )
-
-        chains: list[list[sqlite3.Row]] = []
-        for row in considered:
-            if not chains or int(chains[-1][-1]["sitting_id"]) != int(row["sitting_id"]):
-                chains.append([])
-            chains[-1].append(row)
-
-        for chain in chains:
-            beliefs = _decode_sitting(
-                [int(row["id"]) for row in chain],
-                ranked={
-                    segment_id: identification.candidates
-                    for segment_id, identification in ranked.items()
-                },
-                note_counts={
-                    int(row["id"]): prints[int(row["id"])].note_count for row in chain
-                },
-                unknown_score=_store.settings.autotag_unknown_score,
-            )
-            for row in chain:
-                segment_id = int(row["id"])
-                truth = int(row["piece_id"])
-                belief = beliefs[segment_id]
-                ordered = _chosen_first(ranked[segment_id].candidates, belief.chosen)
-                top = belief.chosen
-                quality.correct_top += int(top == truth)
-                quality.correct_top3 += int(
-                    truth in [candidate.piece_id for candidate in ordered[:3]]
-                )
-                band, _reason = _sequence_verdict(belief, ranked[segment_id])
-                if band == "auto":
-                    quality.auto_attempted += 1
-                    quality.auto_correct += int(top == truth)
-                elif band == "suggest":
-                    quality.offered_attempted += 1
-                    quality.offered_correct += int(top == truth)
-                else:
-                    quality.unresolved += 1
-        return quality
     finally:
         conn.close()
 

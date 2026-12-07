@@ -18,7 +18,7 @@ import pytest
 
 from app import db
 from app.config import settings
-from app.practice import store
+from app.practice import autotag, store
 from app.practice.models import EventBatch, WireNote
 
 #: 2023-11-15, so every sitting created here is closed and segments exist.
@@ -1686,3 +1686,135 @@ def test_negative_controls_inside_multipiece_sitting_stay_untagged(
     assert middle.identified_by is None
     assert middle.technique_suggested is False
     assert middle.candidates and middle.candidates[0].band == "none"
+
+
+def _spy_identify(monkeypatch) -> dict[str, int]:
+    """Count calls to ``autotag.identify`` without altering its behavior."""
+    counts = {"calls": 0}
+    original = autotag.identify
+
+    def counted(*args, **kwargs):
+        counts["calls"] += 1
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(autotag, "identify", counted)
+    return counts
+
+
+def test_identification_quality_second_call_uses_cache_with_zero_identify_calls(
+    fresh_db, monkeypatch
+) -> None:
+    distinct_library()
+    counts = _spy_identify(monkeypatch)
+
+    first = store.identification_quality()
+    assert counts["calls"] > 0
+
+    counts["calls"] = 0
+    second = store.identification_quality()
+    assert counts["calls"] == 0, "second call must hit _QUALITY_CACHE without running identify"
+    assert second == first
+    assert second is not first, "must return a fresh IdentificationQuality instance"
+
+
+def test_identification_quality_live_counters_update_with_zero_identify_calls(
+    fresh_db, monkeypatch
+) -> None:
+    distinct_library()
+    # Unfamiliar notes stay unlabelled so `initial.inferred == 0` and `to_dismiss` can be dismissed.
+    unfamiliar = [87, 89, 87, 95, 54, 53, 95, 90, 53, 42, 87, 68, 48, 41, 35, 80]
+    to_dismiss = segment_of(make_drill(10, unfamiliar))
+
+    initial = store.identification_quality()
+    assert initial.inferred == 0
+    assert initial.rejected == 0
+    assert initial.dismissed == 0
+
+    # Writing an inferred 'similarity' label (via autotag on a matching drill) must surface
+    # in `inferred` immediately without invalidating or re-running `identify`.
+    to_infer = segment_of(make_drill(11, PIECE_A))
+
+    counts = _spy_identify(monkeypatch)
+    after_inferred = store.identification_quality()
+    assert counts["calls"] == 0
+    assert after_inferred.inferred == 1
+    assert after_inferred.evaluated == initial.evaluated
+    assert after_inferred.correct_top == initial.correct_top
+
+    store.resolve_identification(to_infer, "reject")
+    after_reject = store.identification_quality()
+    assert counts["calls"] == 0
+    assert after_reject.inferred == 0
+    assert after_reject.rejected == 1
+
+    store.resolve_identification(to_dismiss, "dismiss")
+    after_dismiss = store.identification_quality()
+    assert counts["calls"] == 0
+    assert after_dismiss.dismissed == 1
+    assert after_dismiss.rejected == 1
+
+
+def test_identification_quality_cache_invalidates_on_label_forget_and_settings(
+    fresh_db, monkeypatch
+) -> None:
+    piece_a, piece_b = distinct_library()
+    extra_seg = labelled_drill(10, PIECE_A, piece_a)
+    store.identification_quality()
+
+    counts = _spy_identify(monkeypatch)
+
+    # 1) Adding a manual label bumps reference_state.version and invalidates.
+    labelled_drill(11, PIECE_C, piece_b)
+    store.identification_quality()
+    assert counts["calls"] > 0
+
+    # 2) Changing an existing manual label bumps reference_state.version and invalidates.
+    counts["calls"] = 0
+    store.assign_piece(extra_seg, piece_b)
+    store.identification_quality()
+    assert counts["calls"] > 0
+
+    # 3) Calling forget_references() clears _QUALITY_CACHE and recomputes.
+    counts["calls"] = 0
+    store.forget_references()
+    store.identification_quality()
+    assert counts["calls"] > 0
+
+    # 4) Changing settings.autotag_unknown_score invalidates and recomputes.
+    counts["calls"] = 0
+    monkeypatch.setattr(
+        store,
+        "settings",
+        dataclasses.replace(
+            store.settings,
+            autotag_unknown_score=store.settings.autotag_unknown_score + 0.05,
+        ),
+    )
+    store.identification_quality()
+    assert counts["calls"] > 0
+
+
+def test_identification_quality_without_reference_state_does_not_cache(
+    fresh_db, monkeypatch
+) -> None:
+    distinct_library()
+    conn = db.connect(settings.db_path)
+    try:
+        conn.execute("DELETE FROM reference_state")
+        conn.commit()
+        assert store._reference_version(conn) == -1
+    finally:
+        conn.close()
+
+    counts = _spy_identify(monkeypatch)
+
+    first = store.identification_quality()
+    first_calls = counts["calls"]
+    assert first_calls > 0
+    assert str(settings.db_path) not in autotag._QUALITY_CACHE
+
+    counts["calls"] = 0
+    second = store.identification_quality()
+    assert counts["calls"] == first_calls, "version == -1 must never serve from cache"
+    assert str(settings.db_path) not in autotag._QUALITY_CACHE
+    assert second == first
