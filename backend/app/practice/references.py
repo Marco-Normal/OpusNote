@@ -471,6 +471,10 @@ def forget_references() -> None:
     from . import portrait as portrait_module
 
     portrait_module.forget()
+    # Same circular-import guard: autotag imports this module at module scope.
+    from . import autotag as autotag_module
+
+    autotag_module.forget_quality_cache()
 
 
 def _database_name(conn: sqlite3.Connection) -> str:
