@@ -108,6 +108,7 @@ class AppState {
   }
 
   private midiWired = false;
+  private pagehideWired = false;
   private reconnectTimer: ReturnType<typeof setInterval> | null = null;
 
   latencyMs = $state(readStoredLatency());
@@ -667,33 +668,49 @@ class AppState {
     return id;
   }
 
-  async bootstrap(): Promise<void> {
+  async bootstrap(): Promise<boolean> {
     // The last notes of a sitting are the ones a reload would take. `pagehide` is the only
     // reliable moment: `beforeunload` is skipped for a bfcache entry, and by `unload` the
     // document is already gone. Registered once, and it does nothing unless capture is on.
-    window.addEventListener('pagehide', () => this.capture.flushOnHide());
+    if (!this.pagehideWired) {
+      this.pagehideWired = true;
+      window.addEventListener('pagehide', () => this.capture.flushOnHide());
+    }
     try {
       await api.health();
       this.apiOnline = true;
       this.errorMessage = null;
-      try {
-        this.host = await api.host();
-      } catch {
-        // Only used to explain the deployment; never block the app on it.
-      }
-      try {
-        const status = await api.systemStatus();
-        this.latencySuggestionMs = status.latency_suggestion_ms;
-      } catch {
-        // Health reporting is a nicety; the app works without it.
-      }
     } catch (error) {
       this.apiOnline = false;
       this.errorMessage = error instanceof Error ? error.message : String(error);
-      return;
+      return false;
     }
-    await this.refreshProfile();
-    await this.refreshWorkout();
+
+    const tasks: Promise<unknown>[] = [
+      api.host().then(
+        (host) => {
+          this.host = host;
+        },
+        () => {
+          // Only used to explain the deployment; never block the app on it.
+        },
+      ),
+      api.systemStatus().then(
+        (status) => {
+          this.latencySuggestionMs = status.latency_suggestion_ms;
+        },
+        () => {
+          // Health reporting is a nicety; the app works without it.
+        },
+      ),
+      this.refreshProfile(),
+      this.refreshWorkout(),
+    ];
+    if (this.piano === null) {
+      tasks.push(this.refreshPiano());
+    }
+    await Promise.allSettled(tasks);
+    return true;
   }
 
   private async checkHeadlessCapture(): Promise<boolean> {
@@ -710,7 +727,7 @@ class AppState {
   /** Called once by the app shell, after `bootstrap()`. */
   async startMidi(): Promise<void> {
     await this.checkHeadlessCapture();
-    await this.autoConnectMidi();
+    await this.autoConnectMidi({ checkHeadless: false });
     if (this.captureEnabled && !this.headlessCaptureActive) {
       this.startCaptureHeartbeat();
     }
@@ -775,7 +792,7 @@ class AppState {
    * showing, because the browser may simply require a gesture, and the Connect
    * button is the honest fallback.
    */
-  async connectMidi(options: { quiet?: boolean } = {}): Promise<void> {
+  async connectMidi(options: { quiet?: boolean; checkHeadless?: boolean } = {}): Promise<void> {
     if (!this.midiWired) {
       this.midiWired = true;
       this.midi.onPorts((ports) => {
@@ -824,7 +841,10 @@ class AppState {
       // must not silently stop the log. Defer to the headless ALSA service when active
       // so opening the UI does not double-log notes.
       if (this.captureEnabled && devices.length > 0) {
-        const headless = await this.checkHeadlessCapture();
+        const headless =
+          options.checkHeadless !== false
+            ? await this.checkHeadlessCapture()
+            : this.headlessCaptureActive;
         if (!headless) {
           this.capture.start();
           this.startCaptureHeartbeat();
@@ -849,10 +869,10 @@ class AppState {
    * this succeeds silently on load. Everywhere else the browser may want a
    * gesture; a bare refusal only arms the Connect button.
    */
-  async autoConnectMidi(): Promise<void> {
+  async autoConnectMidi(options: { checkHeadless?: boolean } = {}): Promise<void> {
     if (!this.midiSupported || this.midiConnected) return;
     this.midi.restorePin(readPinnedFingerprint());
-    await this.connectMidi({ quiet: true });
+    await this.connectMidi({ quiet: true, checkHeadless: options.checkHeadless });
     this.startReconnectLoop();
   }
 

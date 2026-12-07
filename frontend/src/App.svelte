@@ -131,11 +131,16 @@
     }
   }
 
+  async function boot(): Promise<void> {
+    const online = await app.bootstrap();
+    if (online) void app.startMidi();
+  }
+
   onMount(() => {
     // A pasted link has to be honoured before the first paint of a view, so this runs
     // with the other boot work rather than in an effect that may fire twice.
     app.syncFromHash();
-    void app.bootstrap().then(() => app.startMidi());
+    void boot();
   });
 
   // Drives the focus-mode layout in app.css. Set on <html> so the rules can
@@ -196,7 +201,7 @@
   {#if app.apiOnline === false}
     <div class="error-banner">
       {app.errorMessage ?? 'The API is unreachable.'}
-      <button class="ghost" onclick={() => app.bootstrap()}>Retry</button>
+      <button class="ghost" onclick={() => void boot()}>Retry</button>
     </div>
   {/if}
 

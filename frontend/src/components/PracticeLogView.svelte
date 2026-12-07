@@ -29,6 +29,9 @@
   import { formatClock } from '../lib/clock';
   import { inverseOf, type UndoAction } from '../lib/segmentUndo';
   import { createPollRunner, detailIsStale } from '../lib/pollGate';
+  import { LatestRequest } from '../lib/requestGuard';
+
+  const sittingGuard = new LatestRequest();
 
   let summary = $state<AnalyticsSummary | null>(null);
   let week = $state<RatingHistory | null>(null);
@@ -125,15 +128,17 @@
     error = null;
     try {
       await refreshTotals();
-      const [nextWeek, nextSystem, nextQuality] = await Promise.allSettled([
-        api.progressRatings(7),
-        api.systemStatus(),
-        api.practice.identificationQuality(),
+      const [, [nextWeek, nextSystem, nextQuality]] = await Promise.all([
+        openSelectedSitting(),
+        Promise.allSettled([
+          api.progressRatings(7),
+          api.systemStatus(),
+          api.practice.identificationQuality(),
+        ]),
       ]);
       week = nextWeek.status === 'fulfilled' ? nextWeek.value : null;
       system = nextSystem.status === 'fulfilled' ? nextSystem.value : null;
       quality = nextQuality.status === 'fulfilled' ? nextQuality.value : null;
-      await openSelectedSitting();
     } catch (cause) {
       error = cause instanceof Error ? cause.message : String(cause);
     }
@@ -152,6 +157,7 @@
     } else if (sittings.length > 0 && selectedId === null) {
       await select(sittings[0].id);
     } else if (selectedId !== null) {
+      sittingGuard.invalidate();
       selectedId = null;
       detail = null;
     }
@@ -161,10 +167,14 @@
     selectedId = id;
     resegmentConfirm = null;
     app.reflect({ name: 'log', entity: { kind: 'sitting', id } });
+    const token = sittingGuard.next();
     try {
-      detail = await api.practice.sitting(id);
-      if (detail.preparing) void awaitPreparation(id);
+      const next = await api.practice.sitting(id);
+      if (!sittingGuard.isCurrent(token) || selectedId !== id) return;
+      detail = next;
+      if (next.preparing) void awaitPreparation(id, token);
     } catch (cause) {
+      if (!sittingGuard.isCurrent(token) || selectedId !== id) return;
       error = cause instanceof Error ? cause.message : String(cause);
     }
   }
@@ -178,15 +188,15 @@
    * finishes — the job failed, or the process restarted mid-sitting — the twenty-second poll is
    * the backstop, and this must not become a component that fetches for ever.
    */
-  async function awaitPreparation(id: number): Promise<void> {
+  async function awaitPreparation(id: number, token: number): Promise<void> {
     for (let attempt = 0; attempt < PREPARING_TRIES; attempt += 1) {
       await new Promise((resolve) => setTimeout(resolve, PREPARING_RETRY_MS));
       // The player may have selected something else, or started an edit whose own re-read
       // owns `detail`; either way this loop has lost the right to write it.
-      if (selectedId !== id || busy) return;
+      if (!sittingGuard.isCurrent(token) || selectedId !== id || busy) return;
       try {
         const next = await api.practice.sitting(id);
-        if (selectedId !== id) return;
+        if (!sittingGuard.isCurrent(token) || selectedId !== id || busy) return;
         detail = next;
         if (!next.preparing) return;
       } catch {
@@ -217,6 +227,7 @@
     options: { undoable?: boolean } = {},
   ): Promise<void> {
     busy = true;
+    sittingGuard.invalidate();
     error = null;
     resegmentConfirm = null;
     const before = detail?.segments ?? [];
@@ -268,6 +279,7 @@
     if (detail === null) return;
     const sittingId = detail.id;
     busy = true;
+    sittingGuard.invalidate();
     error = null;
     resegmentConfirm = null;
     try {
@@ -404,6 +416,7 @@
         api.practice.summary(days),
         api.practice.sittings(50, includeIgnored || undefined),
       ]);
+      if (busy) return;
       summary = nextSummary;
       sittings = nextSittings;
       const row =
@@ -412,7 +425,10 @@
       // owner's library it is 30 000 notes' worth of derived work, and after a restart it was
       // measured at 70 s — and the list row above already says whether anything moved.
       if (row !== undefined && detailIsStale(row, detail)) {
-        detail = await api.practice.sitting(row.id);
+        const token = sittingGuard.next();
+        const nextDetail = await api.practice.sitting(row.id);
+        if (!sittingGuard.isCurrent(token) || selectedId !== row.id || busy) return;
+        detail = nextDetail;
       }
     } catch {
       // A missed poll is not worth an error banner: the next one is in a few
