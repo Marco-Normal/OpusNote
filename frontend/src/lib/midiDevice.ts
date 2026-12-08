@@ -64,6 +64,73 @@ export function looksSilent(port: DevicePort): boolean {
   return /midi\s*through/i.test(`${port.manufacturer} ${port.name}`);
 }
 
+const ALSA_USER_CLIENT_MIN = 128;
+
+/**
+ * A software/virtual MIDI port (e.g. `Secondo Out:RtMidi output 128:0` or
+ * FluidSynth) rather than a physical instrument.
+ *
+ * Distinct from `looksSilent`: `Midi Through Port-0` is handled by `looksSilent`
+ * and must not match here.
+ */
+export function looksSoftware(port: DevicePort): boolean {
+  if (looksSilent(port)) return false;
+  const alsaMatch = /\s(\d+):(\d+)$/.exec(port.name);
+  if (alsaMatch && Number(alsaMatch[1]) >= ALSA_USER_CLIENT_MIN) {
+    return true;
+  }
+  return /\brtmidi\b|opus-note-capture|fluidsynth|timidity|\bvirtual\b/i.test(
+    `${port.manufacturer} ${port.name}`,
+  );
+}
+
+export const DEFAULT_ALLOWED_CHANNELS: ReadonlySet<number> = new Set([0]);
+
+/**
+ * Parse a 0-indexed MIDI channel filter ('0', '0,2', '0-2', or 'all').
+ * Returns `null` when all 16 channels are allowed, or falls back to
+ * `DEFAULT_ALLOWED_CHANNELS` on empty/invalid input.
+ */
+export function parseAllowedChannels(spec: string | null | undefined): ReadonlySet<number> | null {
+  const raw = (spec ?? '').trim();
+  if (!raw) return DEFAULT_ALLOWED_CHANNELS;
+  if (raw.toLowerCase() === 'all' || raw === '*') return null;
+
+  const channels = new Set<number>();
+  for (const token of raw.split(',')) {
+    const part = token.trim();
+    if (!part) return DEFAULT_ALLOWED_CHANNELS;
+    if (part.includes('-')) {
+      const bounds = part.split('-');
+      if (bounds.length !== 2) return DEFAULT_ALLOWED_CHANNELS;
+      const start = Number(bounds[0].trim());
+      const end = Number(bounds[1].trim());
+      if (
+        !Number.isInteger(start) ||
+        !Number.isInteger(end) ||
+        start < 0 ||
+        end > 15 ||
+        start > end
+      ) {
+        return DEFAULT_ALLOWED_CHANNELS;
+      }
+      for (let ch = start; ch <= end; ch += 1) channels.add(ch);
+    } else {
+      const ch = Number(part);
+      if (!Number.isInteger(ch) || ch < 0 || ch > 15) return DEFAULT_ALLOWED_CHANNELS;
+      channels.add(ch);
+    }
+  }
+  return channels.size > 0 ? channels : DEFAULT_ALLOWED_CHANNELS;
+}
+
+export function isChannelAllowed(
+  channel: number,
+  allowed: ReadonlySet<number> | null,
+): boolean {
+  return allowed === null || allowed.has(channel);
+}
+
 /**
  * Cross-port echo suppression.
  *
@@ -169,6 +236,8 @@ export function chooseActive(
   // not called Midi Through" is a better guess than "whichever was enumerated
   // first", and it is what the device bar displays in the meantime. It never
   // overrides evidence, and it is never trusted enough to *ignore* a port.
+  const hardware = ports.find((port) => !looksSilent(port) && !looksSoftware(port));
+  if (hardware) return hardware.id;
   const audible = ports.find((port) => !looksSilent(port));
   return audible?.id ?? ids[0];
 }

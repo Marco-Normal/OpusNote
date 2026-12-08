@@ -5130,3 +5130,20 @@ Did:
 Contract: no schema change, no API payload change; exact note counts preserved across active, technique, partially-ignored, and all-ignored sittings.
 
 Verified: `backend/tools/falsify.sh backend/tools/falsifications/check_ignored_segments_per_note.sh`; `backend/.venv/bin/python backend/tools/check_docs.py`; `./check.sh --fast`.
+
+## 2026-12-08 — assistant — filter software MIDI ports and bot channels in capture
+
+Scope: `backend/app/practice/midi_capture.py`, `backend/tests/test_midi_capture.py`,
+`frontend/src/lib/midiDevice.ts`, `frontend/src/lib/midiDevice.test.ts`,
+`frontend/src/lib/preferences.ts`, `frontend/src/lib/midi.ts`, `frontend/src/lib/state.svelte.ts`,
+`backend/tools/falsifications/{capture_software_alsa_port,capture_bot_midi_channel}.sh` (new),
+`docs/{ENGINEERING,DEPLOYMENT,FEATURES}.md`, `deploy/README.md`.
+
+Did:
+- **Headless ALSA capture (`midi_capture.py`):** Added `looks_software()` (rejecting ALSA user-space clients `>= 128`, kernel system clients `<= 15`, and `rtmidi`/`fluidsynth`/`timidity`/`virtual` names when `SRT_MIDI_PORT` / `--port` is empty) and `parse_channels()` + `allowed_channels` filtering in `MidiCaptureBuffer` / `_AlsaCaptureRunner` / `--channels` (`SRT_MIDI_CHANNELS`, default `"0"`). Disallowed-channel note-on, note-off, and CC64 are dropped before touching the note gate, open-note queue, or pedal buffer.
+- **Browser Web MIDI (`midiDevice.ts`, `preferences.ts`, `midi.ts`, `state.svelte.ts`):** Added `looksSoftware()`, `DEFAULT_ALLOWED_CHANNELS`, `parseAllowedChannels()`, and `isChannelAllowed()` in `midiDevice.ts`, updated `chooseActive()` and `chooseOutput()` to prefer hardware over software ports, added `srt.midi.channels` preference in `preferences.ts`, and enforced unpinned software-port exclusion and channel filtering in `MidiInput.handleMessage()`.
+- **Tests, falsification & docs:** Added unit tests in `test_midi_capture.py` and `midiDevice.test.ts`, added `capture_software_alsa_port.sh` and `capture_bot_midi_channel.sh` falsification scripts, and updated `ENGINEERING.md`, `DEPLOYMENT.md`, `deploy/README.md`, and `FEATURES.md`.
+
+Contract: no schema or HTTP API change. Headless capture and Web MIDI now default to hardware ports and 0-indexed MIDI channel `0` (MIDI channel 1), overridable via `SRT_MIDI_PORT` / `SRT_MIDI_CHANNELS` (daemon) or pinning / `srt.midi.channels` (browser).
+
+Verified: `backend/.venv/bin/pytest -q backend/tests/test_midi_capture.py`; `cd frontend && npm test`; `./check.sh --fast`.

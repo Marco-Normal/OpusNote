@@ -9,7 +9,7 @@ import { api } from './api';
 import { AudioCaptureClient } from './audioCapture';
 import { CaptureClient, type CaptureStatus } from './capture';
 import { MidiInput, type MidiDeviceInfo, type MidiOutputInfo } from './midi';
-import { fingerprint, type PortSnapshot } from './midiDevice';
+import { fingerprint, parseAllowedChannels, type PortSnapshot } from './midiDevice';
 import {
   PedalGesture,
   type ControllerMove,
@@ -43,6 +43,7 @@ import {
   writeCapture,
   readPinnedFingerprint,
   writePinnedFingerprint,
+  readMidiChannels,
   readStoredLatency,
   writeStoredLatency,
 } from './preferences';
@@ -871,6 +872,7 @@ class AppState {
    */
   async autoConnectMidi(options: { checkHeadless?: boolean } = {}): Promise<void> {
     if (!this.midiSupported || this.midiConnected) return;
+    this.midi.setAllowedChannels(parseAllowedChannels(readMidiChannels()));
     this.midi.restorePin(readPinnedFingerprint());
     await this.connectMidi({ quiet: true, checkHeadless: options.checkHeadless });
     this.startReconnectLoop();

@@ -12,6 +12,7 @@ const BARS_STORAGE_KEY = 'srt.bars';
 const FOCUS_STORAGE_KEY = 'srt.focusMode';
 const CAPTURE_STORAGE_KEY = 'srt.capture';
 const MIDI_PIN_STORAGE_KEY = 'srt.midi.pin';
+const MIDI_CHANNELS_STORAGE_KEY = 'srt.midi.channels';
 const COUNT_IN_BARS_STORAGE_KEY = 'srt.countInBars';
 const CLICK_VOLUME_STORAGE_KEY = 'srt.clickVolume';
 const WEEKLY_TARGET_STORAGE_KEY = 'srt.weeklyTargetDays';
@@ -130,6 +131,14 @@ export function readPinnedFingerprint(): string | null {
 
 export function writePinnedFingerprint(value: string | null): void {
   writeStorage(MIDI_PIN_STORAGE_KEY, value);
+}
+
+export function readMidiChannels(): string {
+  return readStorage(MIDI_CHANNELS_STORAGE_KEY) ?? '0';
+}
+
+export function writeMidiChannels(value: string | null): void {
+  writeStorage(MIDI_CHANNELS_STORAGE_KEY, value);
 }
 
 export function readStoredLatency(): number {

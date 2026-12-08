@@ -2,14 +2,19 @@
 
 from __future__ import annotations
 
+import pytest
+
 from app.practice import capture_status
 from app.practice.midi_capture import (
+    DEFAULT_ALLOWED_CHANNELS,
     MAX_BUFFERED,
     MAX_HOLD_MS,
     MidiCaptureBuffer,
     NoteGate,
     local_tz_offset_minutes,
     looks_silent,
+    looks_software,
+    parse_channels,
     port_matches,
 )
 
@@ -20,10 +25,82 @@ def test_looks_silent_and_port_matches() -> None:
     assert looks_silent("opus-note-capture:input 128:0") is True
     assert looks_silent("CASIO USB-MIDI:CASIO USB-MIDI MIDI 1 24:0") is False
 
+    assert looks_software("Secondo Out:RtMidi output 128:0") is True
+    assert looks_software("FutureBot:out 131:0") is True
+    assert looks_software("FluidSynth virtual port") is True
+    assert looks_software("CASIO USB-MIDI:CASIO USB-MIDI MIDI 1 24:0") is False
+
     assert port_matches("Midi Through:Midi Through Port-0 14:0", "") is False
+    assert port_matches("Secondo Out:RtMidi output 128:0", "") is False
+    assert port_matches("Secondo Out:RtMidi output 128:0", "secondo") is True
+    assert port_matches("FutureBot:out 131:0", "") is False
+    assert port_matches("FluidSynth virtual port", "") is False
     assert port_matches("CASIO USB-MIDI:CASIO USB-MIDI MIDI 1 24:0", "") is True
     assert port_matches("CASIO USB-MIDI:CASIO USB-MIDI MIDI 1 24:0", "casio") is True
     assert port_matches("CASIO USB-MIDI:CASIO USB-MIDI MIDI 1 24:0", "roland") is False
+
+
+def test_parse_channels() -> None:
+    assert parse_channels(None) == DEFAULT_ALLOWED_CHANNELS
+    assert parse_channels("") == DEFAULT_ALLOWED_CHANNELS
+    assert parse_channels("0") == frozenset({0})
+    assert parse_channels("0,2") == frozenset({0, 2})
+    assert parse_channels("0-2") == frozenset({0, 1, 2})
+    assert parse_channels("all") is None
+    assert parse_channels("*") is None
+
+    for bad in ("16", "-1", "abc", "3-1", "0,,2"):
+        with pytest.raises(ValueError):
+            parse_channels(bad)
+
+
+def test_buffer_filters_disallowed_channels() -> None:
+    port = "CASIO USB-MIDI:CASIO USB-MIDI MIDI 1 24:0"
+    buf = MidiCaptureBuffer()
+
+    # Channel 0 note-on pitch 60
+    buf.handle_message(port, [0x90, 60, 80], 1_000)
+    # Bot notes and pedal on channel 1 (0x91, 0x81, 0xB1) must be dropped and
+    # must NOT close the human's held channel-0 pitch 60 note.
+    buf.handle_message(port, [0x91, 62, 90], 1_050)
+    buf.handle_message(port, [0x81, 60, 0], 1_100)
+    buf.handle_message(port, [0x91, 62, 0], 1_150)
+    buf.handle_message(port, [0xB1, 64, 127], 1_180)
+    # Channel 0 CC64 and note-off
+    buf.handle_message(port, [0xB0, 64, 127], 1_200)
+    buf.handle_message(port, [0x80, 60, 0], 1_500)
+
+    notes, pedals = buf.take_batch(1_600)
+    assert notes == [
+        {
+            "epoch_ms": 1_000,
+            "pitch": 60,
+            "velocity": 80,
+            "duration_ms": 500,
+            "channel": 0,
+        }
+    ]
+    assert pedals == [{"epoch_ms": 1_200, "value": 127, "channel": 0}]
+
+    # allowed_channels=None captures all channels
+    buf_all = MidiCaptureBuffer(allowed_channels=None)
+    buf_all.handle_message(port, [0x90, 60, 80], 1_000)
+    buf_all.handle_message(port, [0x80, 60, 0], 1_200)
+    buf_all.handle_message(port, [0x91, 62, 90], 1_100)
+    buf_all.handle_message(port, [0x81, 62, 0], 1_300)
+    all_notes, _ = buf_all.take_batch(1_400)
+    assert [n["channel"] for n in all_notes] == [0, 1]
+
+    # allowed_channels={0, 2} keeps 0 and 2, drops 1
+    buf_subset = MidiCaptureBuffer(allowed_channels=frozenset({0, 2}))
+    buf_subset.handle_message(port, [0x90, 60, 80], 1_000)
+    buf_subset.handle_message(port, [0x80, 60, 0], 1_100)
+    buf_subset.handle_message(port, [0x91, 62, 80], 1_200)
+    buf_subset.handle_message(port, [0x81, 62, 0], 1_300)
+    buf_subset.handle_message(port, [0x92, 64, 80], 1_400)
+    buf_subset.handle_message(port, [0x82, 64, 0], 1_500)
+    subset_notes, _ = buf_subset.take_batch(1_600)
+    assert [n["channel"] for n in subset_notes] == [0, 2]
 
 
 def test_note_gate_dedupes_across_ports_and_keeps_same_port_repeats() -> None:

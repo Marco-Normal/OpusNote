@@ -377,7 +377,8 @@ Every environment variable is optional.
 | `SRT_AUTOTAG_QUALITY_LIMIT` | `400` | Segments read when the matcher reports its own accuracy |
 | `SRT_API_TARGET` | `http://127.0.0.1:8000` | Dev-server proxy target — read by `frontend/vite.config.ts`, not by `config.py` |
 | `SRT_API_URL` | `http://127.0.0.1:8000` | API base URL used by the headless ALSA MIDI capture daemon (`app.practice.midi_capture`) |
-| `SRT_MIDI_PORT` | `""` | Optional ALSA port substring filter for `app.practice.midi_capture`; empty listens on all hardware ports |
+| `SRT_MIDI_PORT` | `""` | Optional ALSA port substring filter for `app.practice.midi_capture`; empty listens on hardware ports only (ignoring system/silent ports and user-space software clients) |
+| `SRT_MIDI_CHANNELS` | `"0"` | 0-indexed MIDI channels captured by `app.practice.midi_capture` (`"0"`, `"0,2"`, `"0-2"`, or `"all"` for all 16 channels) |
 
 ## 9. Known limitations
 

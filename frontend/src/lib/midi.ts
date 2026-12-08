@@ -9,11 +9,14 @@
  */
 
 import {
+  DEFAULT_ALLOWED_CHANNELS,
   NoteGate,
   PortActivity,
   chooseActive,
   fingerprint,
+  isChannelAllowed,
   looksSilent,
+  looksSoftware,
   type DevicePort,
   type PortSnapshot,
 } from './midiDevice';
@@ -130,6 +133,7 @@ export class MidiInput {
   /** A remembered choice: this session's pin, and the durable fingerprint. */
   private pinnedId: string | null = null;
   private pinnedFingerprint: string | null = null;
+  private allowedChannels: ReadonlySet<number> | null = DEFAULT_ALLOWED_CHANNELS;
   private lastPortsEmitMs = 0;
   /**
    * A queue per pitch, not a single slot.
@@ -260,7 +264,11 @@ export class MidiInput {
         if (match) return match;
       }
     }
-    return all.find((output) => !looksSilent(output)) ?? all[0];
+    return (
+      all.find((output) => !looksSilent(output) && !looksSoftware(output)) ??
+      all.find((output) => !looksSilent(output)) ??
+      all[0]
+    );
   }
 
   get hasOutput(): boolean {
@@ -352,6 +360,15 @@ export class MidiInput {
   /** Remember a device before it has appeared, e.g. from localStorage on load. */
   restorePin(rememberedFingerprint: string | null): void {
     this.pinnedFingerprint = rememberedFingerprint;
+  }
+
+  /** Set which 0-indexed MIDI channels are accepted (`null` allows all 16). */
+  setAllowedChannels(channels: ReadonlySet<number> | null): void {
+    this.allowedChannels = channels;
+  }
+
+  getAllowedChannels(): ReadonlySet<number> | null {
+    return this.allowedChannels;
   }
 
   private ports(): DevicePort[] {
@@ -478,9 +495,14 @@ export class MidiInput {
     if (!data || data.length < 2) return;
     // A pin is an explicit instruction: the other ports are ignored entirely.
     if (this.pinnedId !== null && portId !== this.pinnedId) return;
+    if (this.pinnedId === null) {
+      const input = this.inputs.get(portId);
+      if (input && looksSoftware(toDevicePort(input))) return;
+    }
 
     const status = data[0] & 0xf0;
     const channel = data[0] & 0x0f;
+    if (!isChannelAllowed(channel, this.allowedChannels)) return;
     const first = data[1];
     const second = data.length > 2 ? data[2] : 0;
 

@@ -32,9 +32,13 @@ ago`, or `no notes yet` — and reports which one is in use (`Auto · CASIO USB-
 
 - **Automatic by default.** `Use only this` pins a device when certainty is preferred, and
   the choice survives a reload. `Back to automatic selection` reverses it.
-- **Echoes are discarded, not ports ignored.** Every port stays attached, and a note reported
+- **Echoes are discarded, not ports ignored.** Every hardware port stays attached, and a note reported
   twice within 30 ms by two different ports is counted once, so a keyboard that splits zones
   across ports loses nothing.
+- **Software ports and bot channels are filtered out.** Both headless ALSA capture and browser Web MIDI
+  ignore user-space software/virtual MIDI ports (such as `RtMidi` accompaniment or self-playing bots)
+  unless explicitly pinned or overridden, and default to 0-indexed MIDI channel `0` (MIDI channel 1)
+  so partner/bot notes on other channels do not enter the practice log.
 - Development note: use `localhost` rather than `127.0.0.1` for the Vite dev server, since
   that is where it binds and Web MIDI requires a secure context.
 

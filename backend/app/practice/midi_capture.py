@@ -36,11 +36,26 @@ CAPTURE_ORIGIN = "alsa"
 CLIENT_NAME = "opus-note-capture"
 
 _SILENT_PORT_RE = re.compile(r"midi\s*through|\bsystem\b|opus-note-capture", re.IGNORECASE)
+ALSA_KERNEL_SYSTEM_MAX = 15
+ALSA_USER_CLIENT_MIN = 128
+DEFAULT_ALLOWED_CHANNELS: frozenset[int] = frozenset({0})
+_ALSA_CLIENT_PORT_RE = re.compile(r"\s(\d+):(\d+)$")
+_SOFTWARE_PORT_RE = re.compile(r"\brtmidi\b|fluidsynth|timidity|\bvirtual\b", re.IGNORECASE)
 
 
 def looks_silent(name: str) -> bool:
     """Return True for virtual/system ALSA ports that never carry keyboard notes."""
     return bool(_SILENT_PORT_RE.search(name))
+
+
+def looks_software(name: str) -> bool:
+    """Return True for user-space or kernel-system ALSA clients (e.g. RtMidi bots)."""
+    match = _ALSA_CLIENT_PORT_RE.search(name)
+    if match:
+        client_id = int(match.group(1))
+        if client_id >= ALSA_USER_CLIENT_MIN or client_id <= ALSA_KERNEL_SYSTEM_MAX:
+            return True
+    return bool(_SOFTWARE_PORT_RE.search(name))
 
 
 def port_matches(name: str, port_filter: str = "") -> bool:
@@ -49,7 +64,42 @@ def port_matches(name: str, port_filter: str = "") -> bool:
         return False
     if port_filter:
         return port_filter.lower() in name.lower()
-    return True
+    return not looks_software(name)
+
+
+def parse_channels(spec: str | None) -> frozenset[int] | None:
+    """Parse a 0-indexed MIDI channel filter ('0', '0,2', '0-2', or 'all')."""
+    raw = (spec or "").strip()
+    if not raw:
+        return DEFAULT_ALLOWED_CHANNELS
+    if raw.lower() in {"all", "*"}:
+        return None
+    channels: set[int] = set()
+    for token in raw.split(","):
+        part = token.strip()
+        if not part:
+            raise ValueError(f"Empty channel token in {spec!r}")
+        if "-" in part:
+            bounds = part.split("-", 1)
+            try:
+                start = int(bounds[0].strip())
+                end = int(bounds[1].strip())
+            except ValueError as exc:
+                raise ValueError(f"Invalid channel range {part!r} in {spec!r}") from exc
+            if start < 0 or end > 15 or start > end:
+                raise ValueError(f"Channel range {part!r} out of 0..15 bounds")
+            channels.update(range(start, end + 1))
+        else:
+            try:
+                ch = int(part)
+            except ValueError as exc:
+                raise ValueError(f"Invalid channel {part!r} in {spec!r}") from exc
+            if ch < 0 or ch > 15:
+                raise ValueError(f"Channel {ch} out of 0..15 bounds")
+            channels.add(ch)
+    if not channels:
+        raise ValueError(f"No channels specified in {spec!r}")
+    return frozenset(channels)
 
 
 def local_tz_offset_minutes(now_s: float | None = None) -> int:
@@ -91,9 +141,14 @@ class NoteGate:
 class MidiCaptureBuffer:
     """Thread-safe note/pedal capture buffer mirroring ``CaptureClient``."""
 
-    def __init__(self, note_gate_window_ms: int = NOTE_GATE_WINDOW_MS) -> None:
+    def __init__(
+        self,
+        note_gate_window_ms: int = NOTE_GATE_WINDOW_MS,
+        allowed_channels: frozenset[int] | None = DEFAULT_ALLOWED_CHANNELS,
+    ) -> None:
         self._lock = threading.Lock()
         self._gate = NoteGate(window_ms=note_gate_window_ms)
+        self._allowed_channels = allowed_channels
         self._open: dict[int, list[dict[str, Any]]] = {}
         self._notes: list[dict[str, Any]] = []
         self._pedals: list[dict[str, Any]] = []
@@ -104,6 +159,8 @@ class MidiCaptureBuffer:
             return
         status = data[0] & 0xF0
         channel = data[0] & 0x0F
+        if self._allowed_channels is not None and channel not in self._allowed_channels:
+            return
         first = int(data[1])
         second = int(data[2]) if len(data) > 2 else 0
 
@@ -191,7 +248,12 @@ class MidiCaptureBuffer:
 class _AlsaCaptureRunner:
     """Hot-plugging ALSA MIDI listener and HTTP batch poster."""
 
-    def __init__(self, api_url: str, port_filter: str) -> None:
+    def __init__(
+        self,
+        api_url: str,
+        port_filter: str,
+        allowed_channels: frozenset[int] | None = DEFAULT_ALLOWED_CHANNELS,
+    ) -> None:
         try:
             import rtmidi
         except ImportError as exc:
@@ -203,7 +265,7 @@ class _AlsaCaptureRunner:
         self._rtmidi = rtmidi
         self._api_url = api_url.rstrip("/")
         self._port_filter = port_filter
-        self._buffer = MidiCaptureBuffer()
+        self._buffer = MidiCaptureBuffer(allowed_channels=allowed_channels)
         self._session = requests.Session()
         self._probe = rtmidi.MidiIn(rtmidi.API_LINUX_ALSA, name=f"{CLIENT_NAME}-probe")
         self._ports: dict[str, Any] = {}
@@ -366,16 +428,33 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument(
         "--port",
         default=os.environ.get("SRT_MIDI_PORT", ""),
-        help="Optional ALSA port substring filter (default: SRT_MIDI_PORT or all hardware ports)",
+        help="Optional ALSA port substring filter (default: SRT_MIDI_PORT or hardware ports only)",
+    )
+    parser.add_argument(
+        "--channels",
+        default=os.environ.get("SRT_MIDI_CHANNELS", "0"),
+        help=(
+            "0-indexed MIDI channels to capture, e.g. '0', '0,2', '0-2', or 'all' "
+            "(default: SRT_MIDI_CHANNELS or '0')"
+        ),
     )
     args = parser.parse_args(argv)
+
+    try:
+        allowed_channels = parse_channels(args.channels)
+    except ValueError as exc:
+        parser.error(str(exc))
 
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
 
-    runner = _AlsaCaptureRunner(api_url=args.api_url, port_filter=args.port)
+    runner = _AlsaCaptureRunner(
+        api_url=args.api_url,
+        port_filter=args.port,
+        allowed_channels=allowed_channels,
+    )
 
     def _on_signal(_signum: int, _frame: Any) -> None:
         runner.request_stop()
@@ -383,7 +462,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     signal.signal(signal.SIGINT, _on_signal)
     signal.signal(signal.SIGTERM, _on_signal)
 
-    logger.info("Starting headless ALSA MIDI capture -> %s", args.api_url)
+    channels_desc = "all" if allowed_channels is None else ",".join(str(c) for c in sorted(allowed_channels))
+    logger.info(
+        "Starting headless ALSA MIDI capture -> %s (port=%r, channels=%s)",
+        args.api_url,
+        args.port or "<hardware>",
+        channels_desc,
+    )
     runner.run()
     logger.info("Stopped headless ALSA MIDI capture")
     return 0
